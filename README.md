@@ -79,11 +79,13 @@ CI runs both on GitHub's runners, on every push and pull request, and runs `carg
 launches the committed binary by `.mcp.json`'s command. The `plugin` stage strips the
 macOS binary as it links and leaves the Windows one unstamped (`-Brepro`), as their linker otherwise
 hashes rustc's temporary object names into the Mach-O UUID and the link's time into the PE header;
-measured: two uncached builds on an arm64 Mac give the same bytes.
+measured: two uncached builds on one arm64 Mac give the same bytes, but not those of GitHub's x86_64
+runner, so the bytes are a function of the source and the builder's architecture, and the committed ones
+are that runner's: elsewhere than on x86_64 the gate above fails.
 
 **What a passing run guarantees:** the crates format, lint and pass their workflow test, which
 reads `tests/files/` through the built server over MCP; and the committed binaries are bit for bit
-what this source builds, and `server/` holds nothing else; on each of those four systems, the
+what this source builds on x86_64, and `server/` holds nothing else; on each of those four systems, the
 committed binary passes the same workflow test.
 
 **Trusted:** the Rust toolchain, zig and cargo-zigbuild at their pinned versions, the crates in
@@ -102,10 +104,9 @@ by CI; and the four bounds above have no test.
 
 1. Change the source; bump `version` in the plugin's `.claude-plugin/plugin.json` (Claude updates
    a plugin when its version changes).
-2. Rebuild `server/` with the `server` target, as above, and commit it with the source. Where CI's
-   `reproducible` job builds other bytes, it fails and keeps its own as the run's `server` artifact:
-   commit those, after `chmod +x word-read`, as an artifact drops file modes.
-3. Where a commit SHA is pinned, move the pin to the new commit.
+2. Push it: CI's `reproducible` job fails on the new bytes and keeps them as the run's `server`
+   artifact. Commit those as `server/`; the next run, green, has built them again.
+3. Where a commit SHA is pinned, move the pin to that green commit.
 
 The test files change only with `tests/files/document.fodt`: rebuild them with the `files` target
 (`--output type=local,dest=crates/word-read/tests/files`) and commit them.
