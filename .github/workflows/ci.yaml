@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # GitHub's runners: a public repository's pull requests must never reach a self-hosted one.
+  check:
+    runs-on: ubuntu-24.04
+    # Policy: well above a cold build and the tests.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --target check --tag check .
+      - run: docker run --rm check
+
+  # The committed binaries are what the committed source builds: rebuilt, the tree stays clean.
+  reproducible:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Emptied first, so a committed file the build does not write shows as deleted.
+      - run: rm -rf plugins/word-read/server
+      - run: docker build --target server --output type=local,dest=plugins/word-read/server .
+      # Staged first, so a file the build adds counts as a change too.
+      - run: git add --all && git diff --cached --exit-code --stat
+      # GitHub's build is the one to commit where the bytes differ.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server
+          path: plugins/word-read/server/
+
+  # The committed binaries where Claude runs them, launched by `.mcp.json`'s command: both macOS
+  # slices, Windows x64, and Windows on ARM emulating it.
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --package word-read

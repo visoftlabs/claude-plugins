@@ -1,0 +1,11 @@
+[package]
+name = "grammar"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

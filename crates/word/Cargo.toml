@@ -1,0 +1,18 @@
+[package]
+name = "word"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+cfb.workspace = true
+encoding_rs.workspace = true
+grammar.workspace = true
+image.workspace = true
+percent-encoding.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zip.workspace = true

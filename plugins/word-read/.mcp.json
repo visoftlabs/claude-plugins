@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "word-read": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/server/word-read"
+    }
+  }
+}

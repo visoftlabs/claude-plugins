@@ -1,0 +1,53 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+# Unsafe code is a proof obligation that nothing here needs.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Gates that a lint decides.
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+let_underscore_must_use = "deny"
+wildcard_enum_match_arm = "deny"
+await_holding_lock = "deny"
+
+[workspace.dependencies]
+# `alloc` for `encode_string`.
+base64ct = { version = "1.8.3", features = ["alloc"] }
+# A `.doc`'s compound file ([MS-CFB]), the de-facto reader; Microsoft publishes no crate.
+cfb = "0.17.0"
+# A `.doc`'s cp1252 and UTF-16LE pieces, by the WHATWG Encoding Standard (Mozilla's).
+encoding_rs = "0.8.44"
+# Typed grammars and check digits.
+grammar = { path = "crates/grammar" }
+# The four formats a client sends; the defaults add native AV1 code and decoders we never read.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+percent-encoding = "2.3.2"
+# A `.docx`'s parts as streamed events, which its Mealy transcript reads; expands no DTD entity.
+quick-xml = "0.42.0"
+regex = "1.13.2"
+# The Model Context Protocol's own Rust SDK; `transport-io` for `word-read`'s stdio.
+rmcp = { version = "3.16.0", features = ["transport-io"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+# One thread: a stdio server answers one client.
+tokio = { version = "1.55.0", features = ["macros", "rt"] }
+url = "2.5.9"
+# Word documents as text.
+word = { path = "crates/word" }
+# Without the defaults: zstd and bzip2 compile C, and an OPC package is stored or deflated
+# (ECMA-376 Part 2, §8.4); zlib-rs inflates in Rust.
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# The binaries are committed: one unit, linked whole and stripped, is the smallest.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,21 @@
+[package]
+name = "word-read"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64ct.workspace = true
+grammar.workspace = true
+regex.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+word.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+zip.workspace = true

@@ -1,0 +1,16 @@
+{
+  "name": "visoftlabs",
+  "owner": {
+    "name": "visoftlabs"
+  },
+  "metadata": {
+    "description": "visoftlabs' plugins for Claude, each built reproducibly from the source beside it."
+  },
+  "plugins": [
+    {
+      "name": "word-read",
+      "source": "./plugins/word-read",
+      "description": "Reads Word documents (.docx, .doc): text as Markdown, then each embedded image."
+    }
+  ]
+}
