@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build --target check --tag check .
+      - run: docker build --file Containerfile --target check --tag check .
       - run: docker run --rm check
 
   # The committed binaries are what the committed source builds: rebuilt, the tree stays clean.
@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       # Emptied first, so a committed file the build does not write shows as deleted.
       - run: rm -rf plugins/word-read/server
-      - run: docker build --target server --output type=local,dest=plugins/word-read/server .
+      - run: docker build --file Containerfile --target server --output type=local,dest=plugins/word-read/server .
       # Staged first, so a file the build adds counts as a change too.
       - run: git add --all && git diff --cached --exit-code --stat
       # GitHub's build is the one to commit where the bytes differ.

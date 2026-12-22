@@ -67,10 +67,10 @@ the binaries are built from; the tools fetched beside them (curl, xz) and the `f
 LibreOffice come from Debian's archive as it stands. With Docker (Apple's `container` writes a local output under `<dest>/out.tar/<platform>/` instead):
 
 ```bash
-docker build --target check --tag check . && docker run --rm check
+docker build --file Containerfile --target check --tag check . && docker run --rm check
 # The reproducibility gate: rebuilt from source, `server/` holds the committed binaries alone.
 rm -rf plugins/word-read/server
-docker build --target server --output type=local,dest=plugins/word-read/server .
+docker build --file Containerfile --target server --output type=local,dest=plugins/word-read/server .
 git add --all && git diff --cached --exit-code --stat
 ```
 
