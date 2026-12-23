@@ -1,0 +1,20 @@
+{
+  "name": "visoftlabs",
+  "owner": {
+    "name": "visoftlabs"
+  },
+  "metadata": {
+    "description": "visoftlabs' plugins for Claude, each built reproducibly from the source beside it."
+  },
+  "plugins": [
+    {
+      "name": "word-read",
+      "source": {
+        "source": "archive",
+        "url": "https://github.com/visoftlabs/claude-plugins/releases/download/v0.1.2/word-read.zip",
+        "sha256": "d1a764f0c0a8a5b46598457cabdd8eb63616e9ab695826f8103ad77e34278411"
+      },
+      "description": "Reads Word documents (.docx, .doc): text as Markdown, then each embedded image."
+    }
+  ]
+}

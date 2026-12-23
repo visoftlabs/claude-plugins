@@ -1,0 +1,10 @@
+{
+  "name": "word-read",
+  "version": "0.1.2",
+  "description": "Reads Word documents (.docx, .doc): text as Markdown, then each embedded image.",
+  "author": {
+    "name": "visoftlabs"
+  },
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/visoftlabs/claude-plugins"
+}

@@ -1,0 +1,153 @@
+//! A reader of the Word files Claude's own `Read` refuses: a stdio MCP server, `.docx` as Markdown and images, `.doc` as text.
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rmcp::{
+    ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock},
+    schemars, tool, tool_router,
+    transport::stdio,
+};
+use serde::Deserialize;
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read as _},
+    panic,
+    path::{Path, PathBuf},
+    thread,
+};
+use word::{doc, docx};
+
+/// Policy: a zip bomb's bound, 96 MiB, holding a read under 1 GiB resident, as one client's one
+/// thread reads one document at a time. Measured (release, arm64 Mac), the costliest is one
+/// paragraph or table cell of 96 MiB of `\`, escaped twice over (Markdown, then JSON): 874 MiB;
+/// floods of empty or one-letter paragraphs, rows and cells, each element kept charged, peaked at
+/// 103 to 290 MiB (1.1 to 1.5 GiB uncharged); a 100 MiB relationship target at 519 MiB, a 100 MiB
+/// image at 377 MiB.
+const UNZIPPED: u64 = 96 << 20;
+
+/// Policy: a file's bound, 64 MiB, read no further, holding a `.doc`'s read, which no inflation
+/// bounds, under 1 GiB resident too. Measured (release, arm64 Mac), the costliest is a `.doc` of one
+/// piece of 64 MiB of a control character, each written `\u000e` in JSON: 902 MiB; at 96 MiB, 1.35
+/// GiB. A `.docx` of 770 000 empty items, 63 MiB, peaked at 286 MiB.
+const FILE: u64 = 64 << 20;
+
+/// Calibrated: each read's own stack, so `docx`'s nesting bound holds whatever stack a platform
+/// gives its main thread (1 MiB on Windows x64 as MSVC links, where a debug build overflowed at 508).
+/// Measured on arm64 macOS: 512 elements deep read on 512 KiB in release, and need 1 MiB in debug.
+const STACK: usize = 8 << 20;
+
+/// The tool's input: a Word file Claude was handed.
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Read {
+    /// The file's absolute path.
+    path: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unread {
+    #[error("names no .docx or .doc file")]
+    Unnamed,
+    #[error("does not open: {0}")]
+    Io(#[from] io::Error),
+    #[error("has no thread to read it on: {0}")]
+    Thread(io::Error),
+    #[error("is larger than {FILE} bytes")]
+    Large,
+    #[error("is no Word document that reads: {0}")]
+    Docx(#[from] docx::Unreadable),
+    #[error("has its images mislabelled: {0}")]
+    Labels(#[from] docx::Mismatch),
+    #[error("is no Word 97–2003 document that reads: {0}")]
+    Doc(#[from] doc::Unreadable),
+}
+
+/// The Word format a file's name says it holds.
+enum Format {
+    Docx,
+    Doc,
+}
+
+impl Format {
+    /// By its extension, either case: a package's `.docx`, a Word 97–2003 file's `.doc`.
+    fn of(path: &Path) -> Result<Self, Unread> {
+        let extension = path.extension().map(OsStr::to_ascii_lowercase);
+        match extension.as_ref().and_then(|extension| extension.to_str()) {
+            Some("docx") => Ok(Format::Docx),
+            Some("doc") => Ok(Format::Doc),
+            Some(_) | None => Err(Unread::Unnamed),
+        }
+    }
+}
+
+/// A package's parts as Markdown, each image labelled where it sits and following in order, or a Word 97 file's subdocuments.
+fn contents(path: &Path) -> Result<Vec<ContentBlock>, Unread> {
+    let format = Format::of(path)?;
+    let mut bytes = Vec::new();
+    File::open(path)?.take(FILE + 1).read_to_end(&mut bytes)?;
+    let bytes = Some(bytes)
+        .filter(|bytes| bytes.len() as u64 <= FILE)
+        .ok_or(Unread::Large)?;
+    match format {
+        Format::Docx => {
+            let document = docx::read(&bytes, UNZIPPED)?;
+            let rasters = document.rasters();
+            let labels: Vec<String> = (1..=rasters.len())
+                .map(|n| format!("[image {n}]"))
+                .collect();
+            let text = ContentBlock::text(document.markdown(labels.clone())?.join("\n\n"));
+            let images = (labels.into_iter().zip(rasters)).flat_map(|(label, (format, bytes))| {
+                let image = ContentBlock::image(STANDARD.encode(bytes), format.to_mime_type());
+                [ContentBlock::text(label), image]
+            });
+            Ok([text].into_iter().chain(images).collect())
+        }
+        Format::Doc => Ok(vec![ContentBlock::text(doc::read(&bytes)?.join("\n\n"))]),
+    }
+}
+
+struct Reader;
+
+#[tool_router(server_handler)]
+impl Reader {
+    #[tool(
+        name = "read_word",
+        description = "Read a Word document (.docx or .doc) at an absolute path: its text as Markdown, then each image it embeds."
+    )]
+    fn read(&self, Parameters(Read { path }): Parameters<Read>) -> CallToolResult {
+        let read = thread::scope(|scope| {
+            let reader = thread::Builder::new().stack_size(STACK);
+            let reader = reader.spawn_scoped(scope, || contents(&path));
+            (reader.map_err(Unread::Thread)?.join())
+                .unwrap_or_else(|panic| panic::resume_unwind(panic))
+        });
+        match read {
+            Ok(content) => CallToolResult::success(content),
+            Err(why) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "{} {why}",
+                path.display()
+            ))]),
+        }
+    }
+}
+
+/// Why the server stopped short of its client's end.
+#[derive(Debug, thiserror::Error)]
+enum Stopped {
+    #[error("MCP's handshake: {0}")]
+    Handshake(Box<rmcp::service::ServerInitializeError>),
+    #[error("its task: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Stopped> {
+    match Reader.serve(stdio()).await {
+        Ok(running) => {
+            running.waiting().await?;
+            Ok(())
+        }
+        Err(refused) => Err(Stopped::Handshake(Box::new(refused))),
+    }
+}

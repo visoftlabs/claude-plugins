@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # GitHub's runners: a public repository's pull requests must never reach a self-hosted one.
+  check:
+    runs-on: ubuntu-24.04
+    # Policy: well above a cold build and the tests.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --file Containerfile --target check --tag check .
+      - run: docker run --rm check
+
+  # The zip Claude installs is what the source builds: its sha256 is the one `marketplace.json` pins.
+  reproducible:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --file Containerfile --target release --output type=local,dest=target/plugin .
+      # Kept whatever the pin says: `platforms` runs it, and a release's pin is its digest.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin
+          path: target/plugin/word-read.zip
+      - run: docker build --file Containerfile --target pinned .
+
+  # The built zip where Claude runs it, unpacked and launched by its `.mcp.json`'s command: both
+  # macOS slices, Windows x64, and Windows on ARM emulating it.
+  platforms:
+    needs: reproducible
+    # Run whatever the pin says: these bytes run or not on their own.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin
+          path: target/plugin
+      - run: cargo test --locked --package word-read

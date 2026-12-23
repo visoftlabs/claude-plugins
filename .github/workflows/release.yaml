@@ -1,0 +1,33 @@
+name: release
+
+# A tag `v<version>` on a commit whose `marketplace.json` pins that version's zip: the zip
+# built again from source, checked against the pin, attested, and published as the release's asset.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --file Containerfile --target release --output type=local,dest=target/plugin .
+      - run: docker build --file Containerfile --target pinned .
+      - run: test "$GITHUB_REF_NAME" = "v$(jq --raw-output .version plugins/word-read/.claude-plugin/plugin.json)"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/plugin/word-read.zip
+      # Created as a draft, its asset attached, then published: an immutable release locks both.
+      - run: gh release create "$GITHUB_REF_NAME" target/plugin/word-read.zip --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+        env:
+          GH_TOKEN: ${{ github.token }}

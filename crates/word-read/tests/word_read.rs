@@ -1,0 +1,502 @@
+//! `word-read` as a Claude client runs it: MCP over its stdio, one JSON-RPC message a line, reading
+//! the files LibreOffice wrote from `files/document.fodt`.
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+/// `files/document.fodt`'s picture, which LibreOffice embeds unchanged.
+const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mM4o6QERwzEcQDE4xEBiJHuEAAAAABJRU5ErkJggg==";
+
+/// Calibrated on an arm64 Mac: an answer's bound, well above the slowest here (2.6 s, `fields` in a
+/// debug build), well below `fields` read through a field stack scanned per character (75 s, release).
+const ANSWER: Duration = Duration::from_secs(30);
+
+/// A generated package's main document.
+const MAIN: &str = "word/document.xml";
+
+/// A main document whose body is `content`.
+fn body(content: &str) -> String {
+    format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{content}</w:body></w:document>"#
+    )
+}
+
+/// A main document of one paragraph, `content` in its one run.
+fn paragraph(content: &str) -> String {
+    body(&format!("<w:p><w:r>{content}</w:r></w:p>"))
+}
+
+/// A relationships part linking each `(kind, target)`, by ids `rId1` on.
+fn relationships(links: &[(&str, &str)]) -> String {
+    let links: String = (links.iter().enumerate())
+        .map(|(at, (kind, target))| format!(r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#, at + 1))
+        .collect();
+    format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#
+    )
+}
+
+/// A server spawned for one test, killed and reaped on every path out of it.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // PROOF: `kill` of an exited child is `Ok`, and `wait` of a reaped one returns its status.
+        (self.0.kill().and_then(|()| self.0.wait())).expect("the server reaped");
+    }
+}
+
+/// Fields opened and separated, then characters shown through all of them.
+const FIELDS: usize = 300_000;
+const TABS: usize = 1_000_000;
+
+/// `read_word`'s result for each path, read by one `program` after its handshake.
+fn read(program: &Path, paths: &[PathBuf]) -> Vec<Value> {
+    let mut server = Server(
+        Command::new(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = server.0.stdin.take().unwrap();
+    // Read apart, so each answer, and the output's end, is awaited within `ANSWER`.
+    let (answered, answers) = mpsc::channel();
+    let output = BufReader::new(server.0.stdout.take().unwrap());
+    thread::spawn(move || {
+        (output.lines()).try_for_each(|line| answered.send(Some(line.unwrap())))?;
+        answered.send(None)
+    });
+    let answer = || -> Value {
+        let line = answers.recv_timeout(ANSWER).unwrap().expect("an answer");
+        serde_json::from_str(&line).unwrap()
+    };
+    let mut send = |message: Value| writeln!(input, "{message}").unwrap();
+    send(
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "claude-desktop", "version": "1" } } }),
+    );
+    let initialized = answer();
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let results = (paths.iter().enumerate()).map(|(id, path)| {
+        send(
+            json!({ "jsonrpc": "2.0", "id": id + 1, "method": "tools/call",
+            "params": { "name": "read_word", "arguments": { "path": path } } }),
+        );
+        answer()["result"].clone()
+    });
+    let results = results.collect();
+    // Its input ended, the server closes its output as it exits.
+    drop(input);
+    assert_eq!(answers.recv_timeout(ANSWER).unwrap(), None);
+    assert!(server.0.wait().unwrap().success());
+    results
+}
+
+#[test]
+fn word_files_read_as_their_source_says() {
+    reads_as_source_says(Path::new(env!("CARGO_BIN_EXE_word-read")));
+}
+
+/// The released plugin as Claude installs it: the `release` target's zip (README, Validation),
+/// unpacked with its modes, its server launched by the command its `.mcp.json` names; Windows'
+/// process creation appends `.exe` to it. Linux has no binary in it.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn the_plugin_reads_them_too() {
+    let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/plugin/word-read.zip");
+    let root = tempfile::tempdir().unwrap();
+    zip::ZipArchive::new(File::open(zip).unwrap())
+        .unwrap()
+        .extract(root.path())
+        .unwrap();
+    let servers: Value =
+        serde_json::from_slice(&std::fs::read(root.path().join(".mcp.json")).unwrap()).unwrap();
+    let command = "${CLAUDE_PLUGIN_ROOT}/server/word-read";
+    assert_eq!(servers["mcpServers"]["word-read"]["command"], command);
+    reads_as_source_says(&root.path().join("server/word-read"));
+}
+
+fn reads_as_source_says(program: &Path) {
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+    let dir = tempfile::tempdir().unwrap();
+    let copy = |from: &str, to: &str| {
+        let path = dir.path().join(to);
+        std::fs::copy(files.join(from), &path).unwrap();
+        path
+    };
+    // A package whose root relationship names its main document `target`, then `items`.
+    let package = |name: &str, target: &str, items: &mut [(&str, &mut dyn Read)]| {
+        let path = dir.path().join(name);
+        let mut package = zip::ZipWriter::new(File::create(&path).unwrap());
+        let deflated = zip::write::SimpleFileOptions::default();
+        package.start_file("_rels/.rels", deflated).unwrap();
+        write!(package, "{}", relationships(&[("officeDocument", target)])).unwrap();
+        for (item, content) in items {
+            package.start_file(*item, deflated).unwrap();
+            io::copy(content, &mut package).unwrap();
+        }
+        package.finish().unwrap();
+        path
+    };
+    // README's bound on a file, 64 MiB: a package of that size, stored, an item it never reads
+    // padding it, is read; a byte more is refused unread.
+    let sized = |name: &str, size: u64| {
+        let padded = |padding: u64| {
+            let path = dir.path().join(name);
+            let mut package = zip::ZipWriter::new(File::create(&path).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            package.start_file("_rels/.rels", stored).unwrap();
+            write!(package, "{}", relationships(&[("officeDocument", MAIN)])).unwrap();
+            package.start_file(MAIN, stored).unwrap();
+            write!(package, "{}", paragraph("<w:t>Sized</w:t>")).unwrap();
+            package.start_file("padding", stored).unwrap();
+            io::copy(&mut io::repeat(0).take(padding), &mut package).unwrap();
+            package.finish().unwrap();
+            path
+        };
+        let unpadded = std::fs::metadata(padded(0)).unwrap().len();
+        padded(size - unpadded)
+    };
+    // VML's image of relationship `id`.
+    let image = |id: &str| {
+        format!(
+            r#"<v:imagedata xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="{id}"/>"#
+        )
+    };
+    // One header and one image, each spelt by several valid targets; the header linked as a footer
+    // too, and the main document as a header.
+    let linked = paragraph(&format!(
+        "<w:t>Body</w:t>{}{}",
+        image("rId6"),
+        image("rId7")
+    ));
+    let linked_links = relationships(&[
+        ("header", "header%C5%BC.xml"),
+        ("header", "../word/header%c5%bc.xml"),
+        ("header", "/word/headerż.xml"),
+        ("footer", "header%C5%BC.xml"),
+        ("header", "dokument%c5%bc.xml"),
+        ("image", "media/a.png"),
+        ("image", "../word/media/a.png"),
+    ]);
+    let header = paragraph("<w:t>Header</w:t>");
+    let picture = STANDARD.decode(PICTURE).unwrap();
+    // ECMA-376 Part 2, §7.3.4: a folder whose part name holds an escaped `%`, kept escaped in its
+    // zip item's name (Annex A: `/%2541.xml` stays itself), and an image whose non-ASCII name
+    // its item's escapes.
+    let percent = paragraph(&format!("<w:t>Percent</w:t>{}", image("rId1")));
+    let percent_links = relationships(&[("image", "media/ż.png")]);
+    // §6.2.2.3: a part name matches its item's whatever the ASCII letters' case.
+    let cased = paragraph(&format!("<w:t>Cased</w:t>{}", image("rId2")));
+    let cased_links = relationships(&[("header", "HEADER1.XML"), ("image", "Media/A.png")]);
+    // §6.5.3.4: an internal target is a relative reference to a part, so one with a scheme or a
+    // host names none, though its path names one; nor does one the package lacks.
+    let hosted = paragraph("<w:t>Hosted</w:t>");
+    let hosted_links = relationships(&[
+        ("header", "//host/word/header1.xml"),
+        ("footer", "http://host/word/header1.xml"),
+        ("footnotes", "missing.xml"),
+    ]);
+    // A result's own field, instructing, keeps its result hidden too.
+    let nested = paragraph(concat!(
+        r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="begin"/><w:t>x</w:t>"#,
+        r#"<w:fldChar w:fldCharType="separate"/><w:t>hidden</w:t><w:fldChar w:fldCharType="end"/>"#,
+        r#"<w:fldChar w:fldCharType="separate"/><w:t>shown</w:t><w:fldChar w:fldCharType="end"/>"#,
+    ));
+    // Targets that each repeat their part's long folder once resolved, past the unzipped bound.
+    let folder = "d".repeat(60_000);
+    let (based_item, based_rels) = (
+        format!("{folder}/document.xml"),
+        format!("{folder}/_rels/document.xml.rels"),
+    );
+    let targets: Vec<String> = (0..2000).map(|at| format!("h{at}.xml")).collect();
+    let based_links: Vec<(&str, &str)> =
+        (targets.iter()).map(|at| ("image", at.as_str())).collect();
+    let based_links = relationships(&based_links);
+    // A table nested in a cell, which GFM cannot hold, and pipes in both; a carriage return, which
+    // ends a line (CommonMark §2.1), in a cell; then a table of a row with no cells.
+    let cell = |text: &str| format!("<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+    let tables = body(&format!(
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a|b</w:t></w:r></w:p><w:tbl><w:tr>{}{}</w:tr></w:tbl></w:tc>{}</w:tr></w:tbl><w:tbl><w:tr/></w:tbl>",
+        cell("c|d"),
+        cell("e"),
+        cell("f&#13;g"),
+    ));
+    // Text that would read as a label, a link, a table, a heading or a list, were it not escaped.
+    let markdown = body(concat!(
+        r"<w:p><w:r><w:t>[image 1] [a](b) \| c</w:t></w:r></w:p>",
+        "<w:p><w:r><w:t># Heading</w:t><w:br/><w:t>1. item</w:t><w:br/><w:t>| --- |</w:t></w:r></w:p>",
+        r"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>[image 1] \</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+    ));
+    let escaped = paragraph("<w:t>Escaped</w:t>");
+    // README's bound on nesting: 512 elements deep read, 513 refused.
+    let nest = |paragraphs: usize| {
+        body(&format!(
+            "{}<w:r><w:t>Deep</w:t></w:r>{}",
+            "<w:p>".repeat(paragraphs),
+            "</w:p>".repeat(paragraphs)
+        ))
+    };
+    let (deepest, deep) = (nest(512 - 4), nest(513 - 4));
+    // README's bound on inflation, 96 MiB: the root's relationships, its target's resolved name and
+    // a main document holding no element, padded to it, are read; a byte more is refused.
+    let root = relationships(&[("officeDocument", MAIN)]);
+    let empty = body("");
+    let padding = (96 << 20) - root.len() - format!("/{MAIN}").len() - empty.len();
+    let padded = |spaces: usize| empty.clone() + &" ".repeat(spaces);
+    let (bounded, inflated) = (padded(padding), padded(padding + 1));
+    let field = r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/>"#;
+    let fields = paragraph(&(field.repeat(FIELDS) + &"<w:tab/>".repeat(TABS)));
+    let [
+        docx,
+        upper,
+        doc,
+        unnamed,
+        misnamed,
+        escaped,
+        full,
+        oversized,
+        bounded,
+        inflated,
+        deepest,
+        deep,
+        fields,
+        linked,
+        percent,
+        cased,
+        equivalent,
+        hosted,
+        nested,
+        tables,
+        markdown,
+        backslash,
+        unreserved,
+        based,
+    ] = read(
+        program,
+        &[
+            files.join("document.docx"),
+            copy("document.docx", "Umowa najmu.DOCX"),
+            files.join("document.doc"),
+            copy("document.doc", "document.pdf"),
+            copy("document.doc", "document.docx"),
+            // ECMA-376 Part 2, §6.2.2.2 [M1.7]: no segment escapes `/`, though decoded it names one.
+            package(
+                "escaped.docx",
+                "word%2Fdocument.xml",
+                &mut [(MAIN, &mut escaped.as_bytes())],
+            ),
+            sized("largest.docx", 64 << 20),
+            sized("large.docx", (64 << 20) + 1),
+            package("bounded.docx", MAIN, &mut [(MAIN, &mut bounded.as_bytes())]),
+            package(
+                "inflated.docx",
+                MAIN,
+                &mut [(MAIN, &mut inflated.as_bytes())],
+            ),
+            package("deepest.docx", MAIN, &mut [(MAIN, &mut deepest.as_bytes())]),
+            package("deep.docx", MAIN, &mut [(MAIN, &mut deep.as_bytes())]),
+            package("fields.docx", MAIN, &mut [(MAIN, &mut fields.as_bytes())]),
+            // A main document whose name an escaped `ż` spells.
+            package(
+                "linked.docx",
+                "word/dokument%C5%BC.xml",
+                &mut [
+                    ("word/dokumentż.xml", &mut linked.as_bytes()),
+                    (
+                        "word/_rels/dokumentż.xml.rels",
+                        &mut linked_links.as_bytes(),
+                    ),
+                    ("word/headerż.xml", &mut header.as_bytes()),
+                    ("word/media/a.png", &mut picture.as_slice()),
+                ],
+            ),
+            package(
+                "percent.docx",
+                "word%2531/document.xml",
+                &mut [
+                    ("word%2531/document.xml", &mut percent.as_bytes()),
+                    (
+                        "word%2531/_rels/document.xml.rels",
+                        &mut percent_links.as_bytes(),
+                    ),
+                    ("word%2531/media/%C5%BC.png", &mut picture.as_slice()),
+                    // §7.2.5.5: `%31` escapes an unreserved `1`, so this item names no part.
+                    ("word%31/document.xml", &mut escaped.as_bytes()),
+                ],
+            ),
+            package(
+                "cased.docx",
+                "WORD/Document.XML",
+                &mut [
+                    (MAIN, &mut cased.as_bytes()),
+                    ("word/_rels/document.xml.rels", &mut cased_links.as_bytes()),
+                    ("word/header1.xml", &mut header.as_bytes()),
+                    ("word/media/a.png", &mut picture.as_slice()),
+                ],
+            ),
+            // §6.2.2.3: no two parts' names are equivalent.
+            package(
+                "equivalent.docx",
+                MAIN,
+                &mut [
+                    (MAIN, &mut escaped.as_bytes()),
+                    ("Word/Document.xml", &mut escaped.as_bytes()),
+                ],
+            ),
+            package(
+                "hosted.docx",
+                MAIN,
+                &mut [
+                    (MAIN, &mut hosted.as_bytes()),
+                    ("word/_rels/document.xml.rels", &mut hosted_links.as_bytes()),
+                    ("word/header1.xml", &mut header.as_bytes()),
+                ],
+            ),
+            package("nested.docx", MAIN, &mut [(MAIN, &mut nested.as_bytes())]),
+            package("tables.docx", MAIN, &mut [(MAIN, &mut tables.as_bytes())]),
+            package(
+                "markdown.docx",
+                MAIN,
+                &mut [(MAIN, &mut markdown.as_bytes())],
+            ),
+            // §6.2.2.2 [M1.7, M1.8]: no `\`, escaped or not, and no unreserved character escaped.
+            package(
+                "backslash.docx",
+                "word\\document.xml",
+                &mut [("word\\document.xml", &mut escaped.as_bytes())],
+            ),
+            package(
+                "unreserved.docx",
+                "word/document%2Exml",
+                &mut [(MAIN, &mut escaped.as_bytes())],
+            ),
+            package(
+                "based.docx",
+                &based_item,
+                &mut [
+                    (&based_item, &mut escaped.as_bytes()),
+                    (&based_rels, &mut based_links.as_bytes()),
+                ],
+            ),
+        ],
+    )
+    .try_into()
+    .unwrap();
+    // The body, a text box after the paragraph it is anchored in, a deletion left out; then the
+    // page's header, its number a field's result, the footer, the footnote, the endnote and the comment.
+    let text = [
+        "Zażółć gęślą jaźń.",
+        "Before  after.",
+        "Boxed",
+        "| Name | Value |\n| --- | --- |\n| Rent | 1200 |",
+        "Picture: [image 1]",
+        "Noted, commented, kept.",
+        "The end.",
+        "Nagłówek strony 1",
+        "Stopka strony",
+        "\tA footnote.",
+        "\tAn endnote.",
+        "A comment.",
+    ];
+    assert_eq!(
+        docx["content"],
+        json!([
+            { "type": "text", "text": text.join("\n\n") },
+            { "type": "text", "text": "[image 1]" },
+            { "type": "image", "data": PICTURE, "mimeType": "image/png" },
+        ])
+    );
+    assert_eq!(docx["isError"], false);
+    assert_eq!(upper, docx);
+    // Word 97's subdocuments: the body, cells closed by marks, a deletion kept (README, Bounds);
+    // the footnotes, the section's header and footer stories (the empty ones a lone mark), the
+    // comments, the endnotes and the text boxes' story.
+    let text = [
+        "Zażółć gęślą jaźń.\nBefore  after.\nName\tValue\t\tRent\t1200\t\tPicture: \nNoted, commented, keptgone.\nThe end.\n",
+        "\tA footnote.\n\n",
+        "Nagłówek strony 1\n\nStopka strony\n\n\n\n\n\n\n",
+        "A comment.\n\n",
+        "\tAn endnote.\n\n",
+        "Boxed\n\n\n",
+    ];
+    assert_eq!(
+        doc["content"],
+        json!([{ "type": "text", "text": text.join("\n\n") }])
+    );
+    assert_eq!(
+        fields["content"],
+        json!([{ "type": "text", "text": "\t".repeat(TABS) }])
+    );
+    // Each part and image read once, however its target spells it.
+    let pictured = |text: &str| {
+        json!([
+            { "type": "text", "text": text },
+            { "type": "text", "text": "[image 1]" },
+            { "type": "image", "data": PICTURE, "mimeType": "image/png" },
+        ])
+    };
+    assert_eq!(
+        linked["content"],
+        pictured("Body[image 1][image 1]\n\nHeader")
+    );
+    assert_eq!(percent["content"], pictured("Percent[image 1]"));
+    assert_eq!(cased["content"], pictured("Cased[image 1]\n\nHeader"));
+    let text = |text: &str| json!([{ "type": "text", "text": text }]);
+    assert_eq!(hosted["content"], text("Hosted"));
+    assert_eq!(deepest["content"], text("Deep"));
+    assert_eq!(bounded["content"], text(""));
+    assert_eq!(full["content"], text("Sized"));
+    assert_eq!(
+        nested["content"],
+        json!([{ "type": "text", "text": "shown" }])
+    );
+    assert_eq!(
+        tables["content"],
+        text("| a\\|b c\\|d e | f g |\n| --- | --- |")
+    );
+    let markdown_text = [
+        r"\[image 1] \[a](b) \\\| c",
+        "\\# Heading\n1\\. item\n\\| --- \\|",
+        "| \\[image 1] \\\\ |\n| --- |",
+    ];
+    assert_eq!(markdown["content"], text(&markdown_text.join("\n\n")));
+    // A file it cannot read is the tool's error, which Claude reads, not the protocol's.
+    let refused = [
+        &unnamed,
+        &misnamed,
+        &escaped,
+        &oversized,
+        &inflated,
+        &deep,
+        &equivalent,
+        &backslash,
+        &unreserved,
+        &based,
+    ];
+    for refused in refused {
+        assert_eq!(refused["isError"], true, "{refused}");
+    }
+    let said = |refused: &Value| refused["content"][0]["text"].as_str().unwrap().to_owned();
+    let large = " is no Word document that reads: it unzips to more than ";
+    assert!(said(&inflated).contains(large));
+    assert!(said(&based).contains(large));
+    assert!(
+        said(&deep).contains(" is no Word document that reads: its elements nest deeper than ")
+    );
+    assert!(said(&oversized).contains(" is larger than 67108864 bytes"));
+    assert!(said(&equivalent).contains(" is no Word document that reads: two of its items "));
+}
