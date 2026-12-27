@@ -56,15 +56,6 @@ RUN install -D --target-directory=server /server/word-read /server/word-read.exe
 FROM scratch AS release
 COPY --from=package /word-read.zip /
 
-# The reproducibility gate: `marketplace.json` pins this version's release and this zip's sha256.
-FROM package AS pinned
-COPY .claude-plugin/marketplace.json /
-RUN jq --exit-status --arg version "$(jq --raw-output .version .claude-plugin/plugin.json)" \
-      '.plugins[] | select(.name == "word-read").source.url | endswith("/v\($version)/word-read.zip")' /marketplace.json \
- && jq --raw-output '.plugins[] | select(.name == "word-read").source.sha256 + "  /word-read.zip"' /marketplace.json \
-  | sha256sum --check --strict \
- || { sha256sum /word-read.zip; exit 1; }
-
 # Word's and Word 97's files as LibreOffice writes them from one source, an oracle apart from `crates/word`.
 # On x86_64 as `plugin`; whether LibreOffice's bytes follow the builder's architecture is unmeasured.
 FROM --platform=linux/amd64 docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS convert

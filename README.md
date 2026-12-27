@@ -69,7 +69,7 @@ A file it can't read is the tool's error, which Claude reads and explains.
 | `crates/word/`       | Word documents as text, `.docx` and `.doc`.                     |
 | `crates/word-read/`  | The MCP server, and its workflow test over `tests/files/`.      |
 | `crates/grammar/`    | Typed regex grammars, and check digits these crates do not use. |
-| `Containerfile`      | `check`, the zip (`release`), its pin (`pinned`), test `files`. |
+| `Containerfile`      | `check`, the zip (`release`), test `files`.                     |
 
 The zip's `server/` holds a universal macOS binary, `word-read`, and a Windows x64 one, `word-read.exe`; the
 manifest names one command, `${CLAUDE_PLUGIN_ROOT}/server/word-read`, which each system resolves to
@@ -90,15 +90,18 @@ the binaries in 5 minutes). Every build writes under `target/`, which the Rust t
 
 ```bash
 docker build --file Containerfile --target check --tag check . && docker run --rm check
-# The zip, then the reproducibility gate: `marketplace.json` pins its version's release and its sha256.
-rm -rf target/plugin
+# The zip, twice, no cache shared: the same bytes.
+rm -rf target/plugin target/again
 docker build --file Containerfile --target release --output type=local,dest=target/plugin .
-docker build --file Containerfile --target pinned .
+docker build --no-cache --file Containerfile --target release --output type=local,dest=target/again .
+cmp target/plugin/word-read.zip target/again/word-read.zip
+# Each zip `marketplace.json` pins: published, of its sha256, attested (`gh` signed in).
+.github/published.sh
 # On macOS or Windows, the plugin test unpacks `target/plugin/word-read.zip` and runs its server.
 cargo test --locked --package word-read
 ```
 
-CI runs the first two on GitHub's runners, on every push and pull request, keeps the zip as the
+CI runs all but the last on GitHub's runners, on every push and pull request, keeps the zip as the
 run's `plugin` artifact, and runs `cargo test --locked --package word-read` with it on macOS (arm64
 and Intel) and Windows (x64 and ARM64), where the test unpacks it and launches its server by its
 `.mcp.json`'s command. The `package` stage zips the plugin's files sorted, with one fixed time and
@@ -108,16 +111,16 @@ hashes rustc's temporary object names into the Mach-O UUID and the link's time i
 The bytes still follow the builder's architecture (measured: two uncached builds on one arm64 Mac
 gave the same bytes, but not those of GitHub's x86_64 runner), so the `plugin` stage runs on
 `linux/amd64` wherever the build does, emulated elsewhere, and `convert` with it; measured: on an
-arm64 Mac, under Apple's `container` and Rosetta, the gate rebuilt the binaries GitHub's runner
-built.
+arm64 Mac, under Apple's `container` and Rosetta, a build gave the binaries GitHub's runner built.
 
 **What a passing run guarantees:** the crates format, lint and pass their workflow test, which
-reads `tests/files/` through the built server over MCP; the zip `marketplace.json` pins is bit for
-bit what this source builds on `linux/amd64`, and the pin names the release of `plugin.json`'s
-`version`; on each of those four systems, the zip's server, unpacked with its modes, passes the same
-workflow test. A release (`release.yaml`) builds the zip again, checks it against the pin, attests
-its provenance (`gh attestation verify word-read.zip --repo visoftlabs/claude-plugins`) and publishes
-it; the repository's immutable releases keep its tag and asset from moving.
+reads `tests/files/` through the built server over MCP; this source builds the same
+zip twice on `linux/amd64`; on each of those four systems, that zip's server, unpacked with its modes,
+passes the same workflow test; and the zip `marketplace.json` pins is published, of that sha256, and
+attested as built by `release.yaml`. The pin and the source are apart: between releases the source is
+ahead of what Claude installs. A release (`release.yaml`) builds the zip of its tag's commit, attests
+its provenance and publishes it; the repository's immutable releases keep its tag and asset from
+moving.
 
 **Trusted:** the Rust toolchain, zig and cargo-zigbuild at their pinned versions, the crates in
 `Cargo.lock`, LibreOffice as the writer of the test files, an oracle apart from `crates/word`, and a
@@ -138,13 +141,15 @@ as the document wrote them, and a paragraph it indents four columns reads as cod
 
 ## Release
 
-1. Change the source; bump `version` in the plugin's `.claude-plugin/plugin.json` (Claude updates
-   a plugin when its version changes), and point its `marketplace.json` URL at that version's tag,
-   `v<version>`.
-2. Build `release` and `pinned` as in Validation: `pinned` fails printing the zip's sha256. Put it
-   in `marketplace.json`, push, and see CI green.
-3. Tag that commit `v<version>` and push the tag: `release.yaml` publishes the zip.
-4. Install it once from the tag's commit in Claude Code on macOS and Claude Desktop on macOS and
+The source changes on `main` whenever it needs to; Claude installs what `marketplace.json` pins until
+the last step below. So a pin names only what is published already.
+
+1. Bump `version` in the plugin's `.claude-plugin/plugin.json` (Claude updates a plugin when its
+   version changes), push, and see CI green.
+2. Tag that commit `v<version>` and push the tag: `release.yaml` publishes the zip.
+3. Pin it: in `marketplace.json`, that tag's URL and the zip's sha256, which `gh release view
+   v<version> --json assets --jq '.assets[].digest'` prints; push, and see CI green.
+4. Install it once from the pinning commit in Claude Code on macOS and Claude Desktop on macOS and
    Windows (`xattr -l` and `ls -l` on the unpacked `server/word-read` on macOS), then move any
    pinned commit SHA there, stage first.
 

@@ -21,7 +21,7 @@ jobs:
       - run: docker build --file Containerfile --target check --tag check .
       - run: docker run --rm check
 
-  # The zip Claude installs is what the source builds: its sha256 is the one `marketplace.json` pins.
+  # The zip is a function of the source: two builds sharing no cache give the same bytes.
   reproducible:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -30,18 +30,32 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --file Containerfile --target release --output type=local,dest=target/plugin .
-      # Kept whatever the pin says: `platforms` runs it, and a release's pin is its digest.
+      # Kept before the second build: `platforms` runs it.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plugin
           path: target/plugin/word-read.zip
-      - run: docker build --file Containerfile --target pinned .
+      - run: docker build --no-cache --file Containerfile --target release --output type=local,dest=target/again .
+      - run: cmp target/plugin/word-read.zip target/again/word-read.zip
+
+  # What Claude installs: each zip `marketplace.json` pins is published, of that sha256, and attested
+  # as built by this repository's workflow. It says nothing of the source here, which moves on between releases.
+  published:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/published.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   # The built zip where Claude runs it, unpacked and launched by its `.mcp.json`'s command: both
   # macOS slices, Windows x64, and Windows on ARM emulating it.
   platforms:
     needs: reproducible
-    # Run whatever the pin says: these bytes run or not on their own.
+    # Run whatever the second build gives: these bytes run or not on their own.
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
