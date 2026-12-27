@@ -27,6 +27,10 @@ use word::{doc, docx};
 /// image at 377 MiB.
 const UNZIPPED: u64 = 96 << 20;
 
+/// A document's Markdown: each byte kept is escaped into two at most, and each element, kept at 24 bytes
+/// or more, adds fewer than 24 (a cell's marks, a label), so only a defect passes it.
+const MARKDOWN: usize = 2 * UNZIPPED as usize;
+
 /// Policy: a file's bound, 64 MiB, read no further, holding a `.doc`'s read, which no inflation
 /// bounds, under 1 GiB resident too. Measured (release, arm64 Mac), the costliest is a `.doc` of one
 /// piece of 64 MiB of a control character, each written `\u000e` in JSON: 902 MiB; at 96 MiB, 1.35
@@ -57,8 +61,8 @@ enum Unread {
     Large,
     #[error("is no Word document that reads: {0}")]
     Docx(#[from] docx::Unreadable),
-    #[error("has its images mislabelled: {0}")]
-    Labels(#[from] docx::Mismatch),
+    #[error("does not write as Markdown: {0}")]
+    Unwritten(#[from] docx::Unwritten),
     #[error("is no Word 97–2003 document that reads: {0}")]
     Doc(#[from] doc::Unreadable),
 }
@@ -96,7 +100,8 @@ fn contents(path: &Path) -> Result<Vec<ContentBlock>, Unread> {
             let labels: Vec<String> = (1..=rasters.len())
                 .map(|n| format!("[image {n}]"))
                 .collect();
-            let text = ContentBlock::text(document.markdown(labels.clone())?.join("\n\n"));
+            let text =
+                ContentBlock::text(document.markdown(labels.clone(), MARKDOWN)?.join("\n\n"));
             let images = (labels.into_iter().zip(rasters)).flat_map(|(label, (format, bytes))| {
                 let image = ContentBlock::image(STANDARD.encode(bytes), format.to_mime_type());
                 [ContentBlock::text(label), image]

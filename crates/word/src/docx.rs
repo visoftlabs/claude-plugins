@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     fmt::Write,
     io::{self, Cursor, Read},
+    mem,
     string::FromUtf8Error,
 };
 use url::Url;
@@ -107,6 +108,20 @@ pub struct Document {
 #[error("the texts given are not one for each raster image")]
 pub struct Mismatch;
 
+/// Markdown past the bound its reader binds, in bytes: an image's text is written at each of its references.
+#[derive(Debug, thiserror::Error)]
+#[error("its Markdown is longer than {0} bytes")]
+pub struct Long(usize);
+
+/// Why a document is not written as Markdown.
+#[derive(Debug, thiserror::Error)]
+pub enum Unwritten {
+    #[error(transparent)]
+    Mismatch(#[from] Mismatch),
+    #[error(transparent)]
+    Long(#[from] Long),
+}
+
 impl Document {
     /// The raster images, in order: what the reader reads.
     pub fn rasters(&self) -> Vec<(ImageFormat, &[u8])> {
@@ -119,8 +134,8 @@ impl Document {
     }
 
     /// Each part as Markdown, each of `rasters` as `texts` reads it, in their order; empty parts
-    /// left out.
-    pub fn markdown(&self, texts: Vec<String>) -> Result<Vec<String>, Mismatch> {
+    /// left out; refused as it passes `bound` bytes, one run's escaped copy the most made beyond them.
+    pub fn markdown(&self, texts: Vec<String>, bound: usize) -> Result<Vec<String>, Unwritten> {
         let mut given = texts.into_iter();
         let texts: HashMap<usize, String> = (self.pictures.iter())
             .map(|(at, picture)| {
@@ -131,21 +146,20 @@ impl Document {
                 Ok((*at, text))
             })
             .collect::<Result<_, Mismatch>>()?;
-        let render = |blocks: &Vec<Block>| {
-            let mut render = Render {
-                out: String::new(),
-                texts: &texts,
-            };
-            render.blocks(blocks, Place::Flow);
-            render.out
+        given.next().map_or(Ok(()), |_| Err(Mismatch))?;
+        let mut render = Render {
+            out: String::new(),
+            texts: &texts,
+            bound,
+            left: bound,
         };
-        match given.next() {
-            Some(_) => Err(Mismatch),
-            None => Ok((self.parts.iter())
-                .map(render)
-                .filter(|text| !text.is_empty())
-                .collect()),
+        let mut parts = Vec::new();
+        for blocks in &self.parts {
+            render.blocks(blocks, Place::Flow)?;
+            parts.push(mem::take(&mut render.out));
         }
+        parts.retain(|text| !text.is_empty());
+        Ok(parts)
     }
 }
 
@@ -160,96 +174,121 @@ enum Place {
 struct Render<'a> {
     out: String,
     texts: &'a HashMap<usize, String>,
+    /// What every part may hold together, and what is left of it.
+    bound: usize,
+    left: usize,
 }
 
 impl Render<'_> {
     /// `blocks` in order, a paragraph's text boxes after it; in a cell a nested table as its cells'
     /// text, as GFM nests none.
-    fn blocks(&mut self, blocks: &[Block], place: Place) {
+    fn blocks(&mut self, blocks: &[Block], place: Place) -> Result<(), Long> {
         for block in blocks {
             match (block, place) {
                 (Block::Paragraph(pieces, boxes), _) => {
-                    self.item(place, |render| render.line(pieces, place));
-                    self.blocks(boxes, place);
+                    self.item(place, |render| render.line(pieces, place))?;
+                    self.blocks(boxes, place)?;
                 }
-                (Block::Table(rows), Place::Flow) => self.item(place, |render| render.table(rows)),
+                (Block::Table(rows), Place::Flow) => {
+                    self.item(place, |render| render.table(rows))?;
+                }
                 (Block::Table(rows), Place::Cell(_)) => {
-                    (rows.iter().flatten()).for_each(|cell| self.blocks(cell, place));
+                    (rows.iter().flatten()).try_for_each(|cell| self.blocks(cell, place))?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// `text` counted, refused where it passes what is left.
+    fn charge(&mut self, text: &str) -> Result<(), Long> {
+        self.left = (self.left.checked_sub(text.len())).ok_or(Long(self.bound))?;
+        Ok(())
+    }
+
+    /// `text` written where it is within what is left.
+    fn push(&mut self, text: &str) -> Result<(), Long> {
+        self.charge(text)?;
+        self.out.push_str(text);
+        Ok(())
     }
 
     /// What `write` writes, apart from what `place` already holds by a blank line, in a cell a
     /// space; nothing where it writes nothing.
-    fn item(&mut self, place: Place, write: impl FnOnce(&mut Self)) {
+    fn item(
+        &mut self,
+        place: Place,
+        write: impl FnOnce(&mut Self) -> Result<(), Long>,
+    ) -> Result<(), Long> {
         let (start, separator) = match place {
             Place::Flow => (0, "\n\n"),
             Place::Cell(start) => (start, " "),
         };
         let mark = self.out.len();
         // PROOF: a cell's start is the offset its row wrote up to, and the string only grows past it.
-        self.out.push_str(match mark - start {
+        let separator = match mark - start {
             0 => "",
             1.. => separator,
-        });
-        let written = self.out.len();
-        write(self);
-        let kept = match self.out.len() - written {
-            0 => mark,
-            1.. => self.out.len(),
         };
-        self.out.truncate(kept);
+        self.out.push_str(separator);
+        let written = self.out.len();
+        write(self)?;
+        // Charged once it stands: a separator nothing follows is no part of the Markdown.
+        match self.out.len() - written {
+            0 => self.out.truncate(mark),
+            1.. => self.charge(separator)?,
+        }
+        Ok(())
     }
 
     /// A paragraph's runs, the document's text escaped and an image's text as given; in a cell, the
     /// line breaks of both spaces and their pipes escaped.
-    fn line(&mut self, pieces: &[Piece], place: Place) {
+    fn line(&mut self, pieces: &[Piece], place: Place) -> Result<(), Long> {
         let texts = self.texts;
-        for piece in pieces {
-            match (piece, place) {
-                (Piece::Text(text), Place::Flow) => self.escape(&FLOW, text),
-                (Piece::Text(text), Place::Cell(_)) => self.escape(&CELL, text),
-                // PROOF: `markdown` keyed every image the parts embed.
-                (Piece::Image(at), Place::Flow) => self.out.push_str(&texts[at]),
-                (Piece::Image(at), Place::Cell(_)) => self.escape(&LABEL, &texts[at]),
-            }
-        }
+        pieces.iter().try_for_each(|piece| match (piece, place) {
+            (Piece::Text(text), Place::Flow) => self.escape(&FLOW, text),
+            (Piece::Text(text), Place::Cell(_)) => self.escape(&CELL, text),
+            // PROOF: `markdown` keyed every image the parts embed.
+            (Piece::Image(at), Place::Flow) => self.push(&texts[at]),
+            (Piece::Image(at), Place::Cell(_)) => self.escape(&LABEL, &texts[at]),
+        })
     }
 
     /// `text`, what `grammar` finds in it escaped.
-    fn escape(&mut self, grammar: &Regex, text: &str) {
-        self.out.push_str(&grammar.replace_all(text, Escape));
+    fn escape(&mut self, grammar: &Regex, text: &str) -> Result<(), Long> {
+        self.push(&grammar.replace_all(text, Escape))
     }
 
     /// A GFM table, the first row its header; GFM fills a short body row itself, so the header and
     /// delimiter rows alone fix the width, which a transcript keeps above zero.
-    fn table(&mut self, rows: &[Row]) {
+    fn table(&mut self, rows: &[Row]) -> Result<(), Long> {
         let width = rows.iter().map(Vec::len).max().unwrap_or_default();
         for (at, cells) in rows.iter().enumerate() {
             match at {
                 0 => {
-                    self.row(cells);
-                    (cells.len()..width).for_each(|_| self.out.push_str("  |"));
-                    self.out.push_str("\n|");
-                    (0..width).for_each(|_| self.out.push_str(" --- |"));
+                    self.row(cells)?;
+                    (cells.len()..width).try_for_each(|_| self.push("  |"))?;
+                    self.push("\n|")?;
+                    (0..width).try_for_each(|_| self.push(" --- |"))?;
                 }
                 1.. => {
-                    self.out.push('\n');
-                    self.row(cells);
+                    self.push("\n")?;
+                    self.row(cells)?;
                 }
             }
         }
+        Ok(())
     }
 
-    fn row(&mut self, cells: &[Vec<Block>]) {
-        self.out.push('|');
+    fn row(&mut self, cells: &[Vec<Block>]) -> Result<(), Long> {
+        self.push("|")?;
         for cell in cells {
-            self.out.push(' ');
+            self.push(" ")?;
             let start = self.out.len();
-            self.blocks(cell, Place::Cell(start));
-            self.out.push_str(" |");
+            self.blocks(cell, Place::Cell(start))?;
+            self.push(" |")?;
         }
+        Ok(())
     }
 }
 
