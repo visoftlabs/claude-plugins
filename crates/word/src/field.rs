@@ -36,7 +36,8 @@ impl Fields {
     }
 
     pub(crate) fn end(&mut self) -> Result<(), Unbegun> {
-        self.0.pop().map(drop).ok_or(Unbegun)
+        self.0.pop().ok_or(Unbegun)?;
+        Ok(())
     }
 
     pub(crate) fn standing(&self) -> Standing {

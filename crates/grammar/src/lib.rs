@@ -5,7 +5,7 @@ pub mod patterns;
 
 pub use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize, Serializer};
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{fmt, marker::PhantomData, str::FromStr, sync::Arc};
 
 pub trait Grammar {
     const NAME: &str;
@@ -76,6 +76,14 @@ impl<G: Grammar> TryFrom<String> for Matched<G> {
             text: Arc::from(text),
             grammar: PhantomData,
         })
+    }
+}
+
+impl<G: Grammar> FromStr for Matched<G> {
+    type Err = Unmatched;
+
+    fn from_str(text: &str) -> Result<Self, Unmatched> {
+        Self::try_from(text.to_owned())
     }
 }
 

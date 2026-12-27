@@ -148,11 +148,8 @@ enum Stopped {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Stopped> {
-    match Reader.serve(stdio()).await {
-        Ok(running) => {
-            running.waiting().await?;
-            Ok(())
-        }
-        Err(refused) => Err(Stopped::Handshake(Box::new(refused))),
-    }
+    let running =
+        (Reader.serve(stdio()).await).map_err(|refused| Stopped::Handshake(Box::new(refused)))?;
+    running.waiting().await?;
+    Ok(())
 }

@@ -21,12 +21,11 @@ CMD ["cargo", "test", "--release", "--locked", "--workspace"]
 FROM --platform=linux/amd64 docker.io/library/rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c AS plugin
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ZIG=0.17.1
+ADD --checksum=sha256:3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a https://ziglang.org/download/$ZIG/zig-x86_64-linux-$ZIG.tar.xz /tmp/zig.tar.xz
 RUN apt-get update \
- && apt-get install --yes --no-install-recommends curl jq xz-utils zip \
+ && apt-get install --yes --no-install-recommends jq xz-utils zip \
  && rm --recursive --force /var/lib/apt/lists/* \
- && curl --fail --location --remote-name "https://ziglang.org/download/$ZIG/zig-x86_64-linux-$ZIG.tar.xz" \
- && echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig-x86_64-linux-$ZIG.tar.xz" | sha256sum --check --strict \
- && tar --extract --file "zig-x86_64-linux-$ZIG.tar.xz" --directory /opt \
+ && tar --extract --file /tmp/zig.tar.xz --directory /opt \
  && ln --symbolic "/opt/zig-x86_64-linux-$ZIG/zig" /usr/local/bin/zig \
  && cargo install --locked cargo-zigbuild@0.25.0
 # Links rebuilt bit for bit: a Mach-O's UUID hashes its symbol table, which names rustc's randomly

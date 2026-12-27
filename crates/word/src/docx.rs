@@ -786,7 +786,7 @@ impl Machine<'_> {
             (Within::Dropped, _) => Frame::Dropped,
             (Within::Alternate(Chosen::Open), Tag::Choice) => {
                 // PROOF: `within` read the innermost frame as an open `AlternateContent`.
-                drop(self.frames.pop());
+                self.frames.pop();
                 self.frames.push(Frame::Alternate(Chosen::Taken));
                 Frame::Passed
             }

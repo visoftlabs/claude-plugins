@@ -68,7 +68,7 @@ fn read(program: &Path, paths: &[PathBuf]) -> Vec<Value> {
             .spawn()
             .unwrap(),
     );
-    let mut input = server.0.stdin.take().unwrap();
+    let input = server.0.stdin.take().unwrap();
     // Read apart, so each answer, and the output's end, is awaited within `ANSWER`.
     let (answered, answers) = mpsc::channel();
     let output = BufReader::new(server.0.stdout.take().unwrap());
@@ -80,25 +80,27 @@ fn read(program: &Path, paths: &[PathBuf]) -> Vec<Value> {
         let line = answers.recv_timeout(ANSWER).unwrap().expect("an answer");
         serde_json::from_str(&line).unwrap()
     };
-    let mut send = |message: Value| writeln!(input, "{message}").unwrap();
-    send(
-        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+    // Its input ends with this block, and the server closes its output as it exits.
+    let results = {
+        let mut input = input;
+        let mut send = |message: Value| writeln!(input, "{message}").unwrap();
+        send(
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": { "name": "claude-desktop", "version": "1" } } }),
-    );
-    let initialized = answer();
-    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
-    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-    let results = (paths.iter().enumerate()).map(|(id, path)| {
-        send(
-            json!({ "jsonrpc": "2.0", "id": id + 1, "method": "tools/call",
-            "params": { "name": "read_word", "arguments": { "path": path } } }),
         );
-        answer()["result"].clone()
-    });
-    let results = results.collect();
-    // Its input ended, the server closes its output as it exits.
-    drop(input);
+        let initialized = answer();
+        assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+        send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        let results = (paths.iter().enumerate()).map(|(id, path)| {
+            send(
+                json!({ "jsonrpc": "2.0", "id": id + 1, "method": "tools/call",
+            "params": { "name": "read_word", "arguments": { "path": path } } }),
+            );
+            answer()["result"].clone()
+        });
+        results.collect()
+    };
     assert_eq!(answers.recv_timeout(ANSWER).unwrap(), None);
     assert!(server.0.wait().unwrap().success());
     results
