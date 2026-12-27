@@ -2,21 +2,24 @@
 //! each part's XML through a Mealy machine (Part 1, §17), alternate content as Part 3 chooses it.
 
 use crate::field::{Fields, Standing};
-use crate::patterns::{CELL, FLOW, ITEM, LABEL, NON_ASCII, PART, RELATIONSHIP};
+use crate::patterns::{
+    AFTER_IMAGE, CELL, FLOW, ITEM, LABEL, NON_ASCII, PART, PREFIX, PRIVATE, RELATIONSHIP,
+};
+use crate::symbol;
 use image::ImageFormat;
 use percent_encoding::percent_decode_str;
 use quick_xml::{
     NsReader, XmlVersion,
     escape::resolve_predefined_entity,
     events::{BytesStart, Event, attributes::AttrError},
-    name::{Namespace, NamespaceResolver, ResolveResult},
+    name::{Namespace, NamespaceResolver, QName, ResolveResult},
 };
 use regex::{Captures, Regex, Replacer};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     fmt::Write,
     io::{self, Cursor, Read},
-    mem,
+    iter, mem,
     string::FromUtf8Error,
 };
 use url::Url;
@@ -37,6 +40,13 @@ const COMPATIBILITY: &str = "http://schemas.openxmlformats.org/markup-compatibil
 const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const DRAWING_STRICT: &str = "http://purl.oclc.org/ooxml/drawingml/main";
 const VML: &str = "urn:schemas-microsoft-com:vml";
+const MATH: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const MATH_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/math";
+/// Word's own drawings, whose text boxes and pictures are read as any other.
+const SHAPE: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+const GROUP: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup";
+const CANVAS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas";
+const PLACED: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing";
 const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELATIONSHIPS_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 
@@ -61,6 +71,8 @@ pub enum Unreadable {
     Equivalent,
     #[error("it unzips to more than {0} bytes, its targets resolved and its transcript included")]
     Large(u64),
+    #[error("two relationships of one part share an id")]
+    Ambiguous,
     #[error("no part is its main document")]
     Headless,
     #[error("an element stands where WordprocessingML allows none")]
@@ -69,6 +81,8 @@ pub enum Unreadable {
     Unended,
     #[error("a field begins within {} open instructions", u32::MAX)]
     Crowded,
+    #[error("a part ends within an open element")]
+    Truncated,
     #[error("its elements nest deeper than {DEPTH}")]
     Deep,
     #[error("it references an entity XML predefines no meaning for")]
@@ -241,16 +255,25 @@ impl Render<'_> {
         Ok(())
     }
 
-    /// A paragraph's runs, the document's text escaped and an image's text as given; in a cell, the
-    /// line breaks of both spaces and their pipes escaped.
+    /// A paragraph's runs, the document's text escaped and an image's text as given, no text after
+    /// it making it a link's; in a cell, the line breaks of both spaces and their pipes escaped.
     fn line(&mut self, pieces: &[Piece], place: Place) -> Result<(), Long> {
         let texts = self.texts;
-        pieces.iter().try_for_each(|piece| match (piece, place) {
-            (Piece::Text(text), Place::Flow) => self.escape(&FLOW, text),
-            (Piece::Text(text), Place::Cell(_)) => self.escape(&CELL, text),
-            // PROOF: `markdown` keyed every image the parts embed.
-            (Piece::Image(at), Place::Flow) => self.push(&texts[at]),
-            (Piece::Image(at), Place::Cell(_)) => self.escape(&LABEL, &texts[at]),
+        let before = iter::once(None).chain(pieces.iter().map(Some));
+        before.zip(pieces).try_for_each(|(before, piece)| {
+            match (before, piece) {
+                (Some(Piece::Image(_)), Piece::Text(text)) => {
+                    (AFTER_IMAGE.find(text)).map_or(Ok(()), |_| self.push("\\"))?;
+                }
+                (Some(Piece::Text(_)) | None, _) | (_, Piece::Image(_)) => {}
+            }
+            match (piece, place) {
+                (Piece::Text(text), Place::Flow) => self.escape(&FLOW, text),
+                (Piece::Text(text), Place::Cell(_)) => self.escape(&CELL, text),
+                // PROOF: `markdown` keyed every image the parts embed.
+                (Piece::Image(at), Place::Flow) => self.push(&texts[at]),
+                (Piece::Image(at), Place::Cell(_)) => self.escape(&LABEL, &texts[at]),
+            }
         })
     }
 
@@ -382,7 +405,10 @@ struct Package<'a> {
 impl<'a> Package<'a> {
     /// `bytes`' zip, refused where two items name one part (Part 2, §6.2.2.3, §7.2.5.2).
     fn new(bytes: &'a [u8], bound: u64) -> Result<Self, Unreadable> {
-        let zip = ZipArchive::new(Cursor::new(bytes))?;
+        // `file_names_raw` gives two items of one name once, the last.
+        let zip = Some(ZipArchive::new(Cursor::new(bytes))?)
+            .filter(|zip| !zip.has_duplicate_names())
+            .ok_or(Unreadable::Equivalent)?;
         let mut items = HashMap::new();
         let named = (zip.file_names_raw().enumerate())
             .filter_map(|(at, name)| Some((at, std::str::from_utf8(name).ok()?)));
@@ -436,9 +462,12 @@ impl<'a> Package<'a> {
         let base = Url::parse(&format!("opc:/{name}"))?;
         let mut reader = NsReader::from_str(&xml);
         let mut found = Relationships::new();
+        // Its first element: a part cut to nothing links nothing by loss, not by choice.
+        let mut root = None;
         loop {
             match reader.read_event()? {
                 Event::Start(element) | Event::Empty(element) => {
+                    root.get_or_insert_with(|| element.local_name().as_ref().to_owned());
                     let attribute = |name: &str| -> Result<Option<String>, Unreadable> {
                         match element.try_get_attribute(name)? {
                             Some(value) => Ok(Some(value.normalized_value(VERSION)?.into_owned())),
@@ -464,9 +493,21 @@ impl<'a> Package<'a> {
                         }
                         _ => None,
                     };
-                    found.extend(internal);
+                    // An id names one target (Part 2, §6.5.3.4), or a part would go unread.
+                    (internal.into_iter()).try_for_each(|(id, target)| {
+                        found
+                            .insert(id, target)
+                            .map_or(Ok(()), |_| Err(Unreadable::Ambiguous))
+                    })?;
                 }
-                Event::Eof => return Ok(found),
+                Event::Eof => {
+                    closed(&reader)?;
+                    return match root.as_deref() {
+                        Some("Relationships") => Ok(found),
+                        Some(_) => Err(Unreadable::Shape),
+                        None => Err(Unreadable::Truncated),
+                    };
+                }
                 Event::End(_)
                 | Event::Text(_)
                 | Event::CData(_)
@@ -604,6 +645,9 @@ enum Space {
     Drawing,
     Vml,
     Relationships,
+    Math,
+    /// Word's own drawings, passed through to what they hold.
+    Shape,
     Other,
 }
 
@@ -616,6 +660,8 @@ impl Space {
                 DRAWING | DRAWING_STRICT => Space::Drawing,
                 VML => Space::Vml,
                 RELATIONSHIPS | RELATIONSHIPS_STRICT => Space::Relationships,
+                MATH | MATH_STRICT => Space::Math,
+                SHAPE | GROUP | CANVAS | PLACED => Space::Shape,
                 _ => Space::Other,
             },
             ResolveResult::Unbound | ResolveResult::Unknown(_) => Space::Other,
@@ -633,10 +679,37 @@ enum Tag {
     /// An element written as one character.
     Character(&'static str),
     FieldCharacter,
-    /// Deleted or moved-away text, a field's instruction, and properties, which hold none.
+    /// A symbol font's character.
+    Symbol,
+    Equation,
+    /// A paragraph of equations, each on a line of its own.
+    Equations,
+    /// WordArt's words, a watermark's among them.
+    Drawn,
+    /// A part of an equation written as one line of text (`Math`).
+    Math(Math),
+    /// A script, numerator or denominator, by what opens it.
+    Part(&'static str),
+    Degree,
+    /// An operand, `m:e`, and a limit, `m:lim`: what opens them is their parent's.
+    Element,
+    Limit,
+    /// The character a `Listed`'s properties name for one of its places.
+    Mark(Mark),
+    /// A fraction's type.
+    Bar,
+    /// A part of an equation no line of text writes without changing it: an accent, a bar, a strike, a
+    /// phantom, a matrix, a system, scripts before their base.
+    Unlinear,
+    /// An equation object's own formatting, and a deletion, which there deletes the object (§22.1.2.23).
+    Control,
+    Deleted,
+    /// Moved-away text, a field's instruction, and properties, which hold none.
     Dropped,
     Alternate,
     Choice,
+    /// A `Choice` requiring a namespace not read here.
+    Unread,
     Fallback,
     /// An image a DrawingML `blip` embeds by `r:embed`, or a VML `imagedata` by `r:id`.
     Image(&'static str),
@@ -651,29 +724,128 @@ impl Tag {
             (Space::Word, "tr") => Tag::Row,
             (Space::Word, "tc") => Tag::Cell,
             (Space::Word, "t") => Tag::Text,
-            (Space::Word, "tab") => Tag::Character("\t"),
+            (Space::Word, "tab" | "ptab") => Tag::Character("\t"),
             (Space::Word, "br" | "cr") => Tag::Character("\n"),
             (Space::Word, "noBreakHyphen") => Tag::Character("\u{2011}"),
             (Space::Word, "softHyphen") => Tag::Character("\u{AD}"),
             (Space::Word, "fldChar") => Tag::FieldCharacter,
             (
                 Space::Word,
-                "del" | "moveFrom" | "delText" | "instrText" | "delInstrText" | "pPr" | "rPr",
+                "moveFrom" | "delText" | "instrText" | "delInstrText" | "pPr" | "rPr",
             ) => Tag::Dropped,
+            (Space::Word, "del") => Tag::Deleted,
+            (Space::Word, "sym") => Tag::Symbol,
+            (Space::Math, "ctrlPr") => Tag::Control,
+            (Space::Math, "t") => Tag::Text,
+            (Space::Math, "oMath") => Tag::Equation,
+            (Space::Math, "oMathPara") => Tag::Equations,
+            // Their defaults (Part 1, §22.1.2.24, §22.1.2.70, §22.1.2.36).
+            (Space::Math, "d") => Tag::Math(Math::listed("(", "|", ")")),
+            (Space::Math, "nary") => Tag::Math(Math::listed("∫", "", "")),
+            // Whole within its own brackets, and apart from a number before it: `2 ((1)/(2))`.
+            (Space::Math, "f") => Tag::Math(Math::listed(" (", "/", ")")),
+            (Space::Math, "rad") => Tag::Math(Math::Radical(Some("√("))),
+            (Space::Math, "func") => Tag::Math(Math::Function),
+            (Space::Math, "limLow") => Tag::Math(Math::Lower),
+            (Space::Math, "limUpp") => Tag::Math(Math::Upper),
+            (Space::Math, "num" | "den") => Tag::Part("("),
+            (Space::Math, "deg") => Tag::Degree,
+            (Space::Math, "sub") => Tag::Part("_("),
+            (Space::Math, "sup") => Tag::Part("^("),
+            (Space::Math, "e") => Tag::Element,
+            (Space::Math, "lim") => Tag::Limit,
+            (Space::Math, "begChr" | "chr") => Tag::Mark(Mark::Open),
+            (Space::Math, "sepChr") => Tag::Mark(Mark::Between),
+            (Space::Math, "endChr") => Tag::Mark(Mark::Close),
+            (Space::Math, "type") => Tag::Bar,
+            (
+                Space::Math,
+                "acc" | "bar" | "borderBox" | "eqArr" | "groupChr" | "m" | "phant" | "sPre",
+            ) => Tag::Unlinear,
             (Space::Compatibility, "AlternateContent") => Tag::Alternate,
             (Space::Compatibility, "Choice") => Tag::Choice,
             (Space::Compatibility, "Fallback") => Tag::Fallback,
             (Space::Drawing, "blip") => Tag::Image("embed"),
             (Space::Vml, "imagedata") => Tag::Image("id"),
+            (Space::Vml, "textpath") => Tag::Drawn,
             (
                 Space::Word
                 | Space::Compatibility
                 | Space::Drawing
                 | Space::Vml
                 | Space::Relationships
+                | Space::Math
+                | Space::Shape
                 | Space::Other,
                 _,
             ) => Tag::Other,
+        }
+    }
+}
+
+/// An open part of an equation, written linearly as UnicodeMath does (Unicode Technical Note 28).
+enum Math {
+    /// Written between what opens it, held until something stands in it, and `)`.
+    Group(Option<&'static str>),
+    /// Operands apart: a delimiter's, an integral's or sum's after its sign, a fraction's two.
+    Listed(Listed),
+    /// `√(` about its operand, or, where its degree opened it already, `√(3&`, its close alone.
+    Radical(Option<&'static str>),
+    /// A root's degree, by what opens it, held until something stands in it.
+    Degree(Option<&'static str>),
+    /// `(` about its operand; `_(` and `^(` about its limit.
+    Function,
+    Lower,
+    Upper,
+}
+
+struct Listed {
+    open: String,
+    between: String,
+    close: String,
+    place: Operand,
+}
+
+/// Which operand of a `Listed` comes next.
+#[derive(Clone, Copy)]
+enum Operand {
+    First,
+    Later,
+}
+
+/// A place of a `Listed` its properties name a character for.
+#[derive(Clone, Copy)]
+enum Mark {
+    Open,
+    Between,
+    Close,
+}
+
+impl Math {
+    fn listed(open: &str, between: &str, close: &str) -> Self {
+        Math::Listed(Listed {
+            open: open.to_owned(),
+            between: between.to_owned(),
+            close: close.to_owned(),
+            place: Operand::First,
+        })
+    }
+}
+
+impl Listed {
+    fn mark(&mut self, mark: Mark, character: String) {
+        match mark {
+            Mark::Open => self.open = character,
+            Mark::Between => self.between = character,
+            Mark::Close => self.close = character,
+        }
+    }
+
+    /// What stands before the next operand.
+    fn next(&mut self) -> String {
+        match mem::replace(&mut self.place, Operand::Later) {
+            Operand::First => self.open.clone(),
+            Operand::Later => self.between.clone(),
         }
     }
 }
@@ -685,9 +857,13 @@ enum Frame {
     Row(Row),
     Cell(Vec<Block>),
     Text,
-    /// `mc:AlternateContent`: the first `Choice` is read, every other branch dropped (Part 3, §10.2).
+    /// `mc:AlternateContent`: the first `Choice` read here in every namespace it requires, or the
+    /// `Fallback`, every other branch dropped (Part 3, §7.6).
     Alternate(Chosen),
+    Math(Math),
     Dropped,
+    /// An equation object's `m:ctrlPr`.
+    Control,
     Passed,
 }
 
@@ -701,6 +877,8 @@ enum Chosen {
 enum Within {
     Dropped,
     Alternate(Chosen),
+    /// In an equation's part, by what opens an operand, a limit there.
+    Math(Option<&'static str>, Option<&'static str>),
     Other,
 }
 
@@ -715,7 +893,8 @@ struct Machine<'a> {
 }
 
 /// Part `xml`'s blocks, its images resolved through `links`, each element kept charged to `budget`:
-/// the text they hold is no longer than the XML it was read from, which `budget` holds already.
+/// the text they hold is no longer than the XML it was read from, which `budget` holds already, but
+/// for what an equation's parts add, which is charged too.
 fn transcribe(
     xml: &str,
     links: &Relationships,
@@ -729,9 +908,19 @@ fn transcribe(
         links,
         budget,
     };
+    // One element, WordprocessingML's: a part cut to nothing is not an empty one.
+    let mut roots = Vec::new();
     loop {
         let (resolved, event) = reader.read_resolved_event()?;
         let space = Space::of(&resolved);
+        // A prefix bound to nothing would hide its element's text (Namespaces in XML 1.0, §5).
+        match (&resolved, &event) {
+            (ResolveResult::Unknown(_), _) => return Err(Unreadable::Shape),
+            (_, Event::Start(_) | Event::Empty(_)) => {
+                roots.extend(machine.frames.is_empty().then_some(space));
+            }
+            (ResolveResult::Bound(_) | ResolveResult::Unbound, _) => {}
+        }
         match event {
             Event::Start(element) => machine.start(space, &element, reader.resolver())?,
             Event::Empty(element) => {
@@ -750,6 +939,12 @@ fn transcribe(
                 }
             }
             Event::Eof => {
+                closed(&reader)?;
+                match roots.as_slice() {
+                    [Space::Word] => {}
+                    [] => return Err(Unreadable::Truncated),
+                    [_, ..] => return Err(Unreadable::Shape),
+                }
                 machine.fields.finish().or(Err(Unreadable::Unended))?;
                 return Ok(machine.blocks);
             }
@@ -772,27 +967,37 @@ impl Machine<'_> {
         let within = match self.frames.last() {
             Some(Frame::Dropped) => Within::Dropped,
             Some(Frame::Alternate(chosen)) => Within::Alternate(*chosen),
+            Some(Frame::Math(math)) => match math {
+                Math::Radical(open) => Within::Math(*open, None),
+                Math::Function => Within::Math(Some("("), None),
+                Math::Lower => Within::Math(None, Some("_(")),
+                Math::Upper => Within::Math(None, Some("^(")),
+                Math::Group(_) | Math::Degree(_) | Math::Listed(_) => Within::Math(None, None),
+            },
             Some(
                 Frame::Paragraph(..)
                 | Frame::Table(_)
                 | Frame::Row(_)
                 | Frame::Cell(_)
                 | Frame::Text
+                | Frame::Control
                 | Frame::Passed,
             )
             | None => Within::Other,
         };
-        let frame = match (within, Tag::of(space, element.local_name().as_ref())) {
+        let frame = match (within, tag(space, element, resolver)?) {
             (Within::Dropped, _) => Frame::Dropped,
-            (Within::Alternate(Chosen::Open), Tag::Choice) => {
+            (Within::Alternate(Chosen::Open), Tag::Choice | Tag::Fallback) => {
                 // PROOF: `within` read the innermost frame as an open `AlternateContent`.
                 self.frames.pop();
                 self.frames.push(Frame::Alternate(Chosen::Taken));
                 Frame::Passed
             }
-            (Within::Alternate(Chosen::Open), Tag::Fallback) => Frame::Passed,
-            (Within::Alternate(Chosen::Taken), Tag::Choice | Tag::Fallback) => Frame::Dropped,
-            (Within::Other, Tag::Choice | Tag::Fallback) => return Err(Unreadable::Shape),
+            (Within::Alternate(Chosen::Taken), Tag::Choice | Tag::Fallback)
+            | (Within::Alternate(_), Tag::Unread) => Frame::Dropped,
+            (Within::Math(..) | Within::Other, Tag::Choice | Tag::Unread | Tag::Fallback) => {
+                return Err(Unreadable::Shape);
+            }
             (_, Tag::Paragraph) => Frame::Paragraph(Vec::new(), Vec::new()),
             (_, Tag::Table) => Frame::Table(Vec::new()),
             (_, Tag::Row) => Frame::Row(Vec::new()),
@@ -811,6 +1016,73 @@ impl Machine<'_> {
                     Some(_) | None => return Err(Unreadable::Shape),
                 }
                 Frame::Passed
+            }
+            (_, Tag::Symbol) => {
+                let font = attribute(element, resolver, Space::Word, "font")?.unwrap_or_default();
+                let read = match attribute(element, resolver, Space::Word, "char")? {
+                    Some(code) => {
+                        let code = u32::from_str_radix(&code, 16).or(Err(Unreadable::Shape))?;
+                        symbol::read(&font, code)
+                    }
+                    // Its schema lets it name none.
+                    None => symbol::UNKNOWN,
+                };
+                self.emit(Piece::Text(read.into()))?;
+                Frame::Passed
+            }
+            // One in no paragraph (Part 1, §17.2.2) is one of its own.
+            (_, Tag::Equation) => {
+                self.operand()?;
+                match self.hosted() {
+                    Some(()) => Frame::Passed,
+                    None => Frame::Paragraph(Vec::new(), Vec::new()),
+                }
+            }
+            (_, Tag::Equations) => match self.hosted() {
+                Some(()) => Frame::Math(Math::listed("", "\n", "")),
+                None => Frame::Passed,
+            },
+            (_, Tag::Drawn) => {
+                let words = attribute(element, resolver, Space::Other, "string")?;
+                (words.into_iter()).try_for_each(|words| self.say(&words))?;
+                Frame::Passed
+            }
+            (_, Tag::Math(math)) => Frame::Math(math),
+            (_, Tag::Part(open)) => {
+                self.operand()?;
+                Frame::Math(Math::Group(Some(open)))
+            }
+            (_, Tag::Degree) => Frame::Math(Math::Degree(Some("√("))),
+            (Within::Math(Some(open), _), Tag::Element)
+            | (Within::Math(_, Some(open)), Tag::Limit) => Frame::Math(Math::Group(Some(open))),
+            (_, Tag::Element | Tag::Limit) => {
+                self.operand()?;
+                Frame::Passed
+            }
+            (_, Tag::Mark(mark)) => {
+                let character = attribute(element, resolver, Space::Math, "val")?;
+                (character.into_iter()).for_each(|character| self.mark(mark, &character));
+                Frame::Passed
+            }
+            (_, Tag::Bar) => {
+                let bar = attribute(element, resolver, Space::Math, "val")?;
+                (bar.into_iter().filter(|bar| bar == "noBar"))
+                    .for_each(|_| self.mark(Mark::Between, " over "));
+                Frame::Passed
+            }
+            (_, Tag::Unlinear) => {
+                self.say("(equation)")?;
+                Frame::Dropped
+            }
+            (_, Tag::Control) => Frame::Control,
+            (_, Tag::Deleted) => {
+                // Its operands' runs carry their own deletion; its signs go with it.
+                let object = match self.frames.as_mut_slice() {
+                    [.., object @ Frame::Math(_), Frame::Passed, Frame::Control] => Some(object),
+                    _ => None,
+                };
+                (object.into_iter()).for_each(|object| *object = Frame::Dropped);
+                Frame::Dropped
             }
             (_, Tag::Dropped) => Frame::Dropped,
             (_, Tag::Alternate) => Frame::Alternate(Chosen::Open),
@@ -861,6 +1133,8 @@ impl Machine<'_> {
                     | Frame::Text
                     | Frame::Alternate(_)
                     | Frame::Dropped
+                    | Frame::Math(_)
+                    | Frame::Control
                     | Frame::Passed,
                 )
                 | None => Err(Unreadable::Shape),
@@ -878,11 +1152,33 @@ impl Machine<'_> {
                     | Frame::Text
                     | Frame::Alternate(_)
                     | Frame::Dropped
+                    | Frame::Math(_)
+                    | Frame::Control
                     | Frame::Passed,
                 )
                 | None => Err(Unreadable::Shape),
             },
-            Some(Frame::Text | Frame::Alternate(_) | Frame::Dropped | Frame::Passed) => Ok(()),
+            Some(Frame::Math(Math::Group(None) | Math::Radical(None))) => self.say(")"),
+            Some(Frame::Math(Math::Degree(None))) => {
+                let root = match parent(&mut self.frames) {
+                    Some(Frame::Math(Math::Radical(open))) => Some(open),
+                    Some(_) | None => None,
+                };
+                (root.into_iter()).for_each(|open| *open = None);
+                self.say("&")
+            }
+            Some(Frame::Math(Math::Listed(listed))) => self.say(&listed.close),
+            Some(Frame::Math(
+                Math::Group(Some(_))
+                | Math::Degree(Some(_))
+                | Math::Radical(Some(_))
+                | Math::Function
+                | Math::Lower
+                | Math::Upper,
+            )) => Ok(()),
+            Some(
+                Frame::Text | Frame::Alternate(_) | Frame::Dropped | Frame::Control | Frame::Passed,
+            ) => Ok(()),
             None => Err(Unreadable::Shape),
         }
     }
@@ -890,7 +1186,10 @@ impl Machine<'_> {
     /// Character data counts only inside `w:t`.
     fn text(&mut self, text: &str) -> Result<(), Unreadable> {
         match self.frames.last() {
-            Some(Frame::Text) => self.emit(Piece::Text(text.to_owned())),
+            Some(Frame::Text) => {
+                let read = PRIVATE.replace_all(text, "\u{FFFD}");
+                self.emit(Piece::Text(read.into_owned()))
+            }
             Some(
                 Frame::Paragraph(..)
                 | Frame::Table(_)
@@ -898,6 +1197,8 @@ impl Machine<'_> {
                 | Frame::Cell(_)
                 | Frame::Alternate(_)
                 | Frame::Dropped
+                | Frame::Math(_)
+                | Frame::Control
                 | Frame::Passed,
             )
             | None => Ok(()),
@@ -910,6 +1211,7 @@ impl Machine<'_> {
             Standing::Instructing => return Ok(()),
             Standing::Shown => {}
         }
+        let opened = self.open()?;
         let pieces = (self.frames.iter_mut().rev())
             .find_map(|frame| match frame {
                 Frame::Paragraph(pieces, _) => Some(pieces),
@@ -919,18 +1221,86 @@ impl Machine<'_> {
                 | Frame::Text
                 | Frame::Alternate(_)
                 | Frame::Dropped
+                | Frame::Math(_)
+                | Frame::Control
                 | Frame::Passed => None,
             })
             .ok_or(Unreadable::Shape)?;
-        match (pieces.last_mut(), piece) {
-            (Some(Piece::Text(last)), Piece::Text(text)) => last.push_str(&text),
-            (Some(Piece::Image(_)) | None, piece)
-            | (Some(Piece::Text(_)), piece @ Piece::Image(_)) => {
-                self.budget.take(size_of::<Piece>())?;
-                pieces.push(piece);
+        for piece in opened.map(Piece::Text).into_iter().chain([piece]) {
+            match (pieces.last_mut(), piece) {
+                (Some(Piece::Text(last)), Piece::Text(text)) => last.push_str(&text),
+                (Some(Piece::Image(_)) | None, piece)
+                | (Some(Piece::Text(_)), piece @ Piece::Image(_)) => {
+                    self.budget.take(size_of::<Piece>())?;
+                    pieces.push(piece);
+                }
             }
         }
         Ok(())
+    }
+
+    /// What opens each group of an equation the innermost paragraph holds, once something stands in it.
+    fn open(&mut self) -> Result<Option<String>, Unreadable> {
+        let opened: String = (self.frames.iter_mut().rev())
+            .take_while(|frame| !matches!(frame, Frame::Paragraph(..)))
+            .filter_map(|frame| match frame {
+                Frame::Math(Math::Group(open) | Math::Degree(open)) => open.take(),
+                Frame::Math(
+                    Math::Listed(_) | Math::Radical(_) | Math::Function | Math::Lower | Math::Upper,
+                )
+                | Frame::Paragraph(..)
+                | Frame::Table(_)
+                | Frame::Row(_)
+                | Frame::Cell(_)
+                | Frame::Text
+                | Frame::Alternate(_)
+                | Frame::Dropped
+                | Frame::Control
+                | Frame::Passed => None,
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        self.budget.take(opened.len())?;
+        Ok(Some(opened).filter(|opened| !opened.is_empty()))
+    }
+
+    /// `text` an equation's part adds, where it is any.
+    fn say(&mut self, text: &str) -> Result<(), Unreadable> {
+        match text {
+            "" => Ok(()),
+            text => {
+                self.budget.take(text.len())?;
+                self.emit(Piece::Text(text.to_owned()))
+            }
+        }
+    }
+
+    /// What an operand beginning in a `Listed` stands after.
+    fn operand(&mut self) -> Result<(), Unreadable> {
+        let before = match self.frames.last_mut() {
+            Some(Frame::Math(Math::Listed(listed))) => listed.next(),
+            Some(_) | None => String::new(),
+        };
+        self.say(&before)
+    }
+
+    /// `character` named by the properties of the `Listed` they stand in.
+    fn mark(&mut self, mark: Mark, character: &str) {
+        let listed = match parent(&mut self.frames) {
+            Some(Frame::Math(Math::Listed(listed))) => Some(listed),
+            Some(_) | None => None,
+        };
+        (listed.into_iter()).for_each(|listed| listed.mark(mark, character.to_owned()));
+    }
+
+    /// That what stands here is a paragraph's: one is open, and no cell within it.
+    fn hosted(&self) -> Option<()> {
+        (self.frames.iter().rev())
+            .find(|frame| matches!(frame, Frame::Paragraph(..) | Frame::Cell(_)))
+            .filter(|frame| matches!(frame, Frame::Paragraph(..)))
+            .map(|_| ())
     }
 
     /// A finished block into the innermost cell, the paragraph a text box is anchored in, or the part.
@@ -943,6 +1313,8 @@ impl Machine<'_> {
             | Frame::Text
             | Frame::Alternate(_)
             | Frame::Dropped
+            | Frame::Math(_)
+            | Frame::Control
             | Frame::Passed => None,
         });
         match host {
@@ -956,6 +1328,37 @@ impl Machine<'_> {
 /// The innermost frame a content control (`w:sdt`, `w:customXml`) passed through leaves.
 fn parent(frames: &mut [Frame]) -> Option<&mut Frame> {
     (frames.iter_mut().rev()).find(|frame| !matches!(frame, Frame::Passed))
+}
+
+/// `element`'s tag, a `Choice` told by the namespaces it requires (Part 3, §7.6).
+fn tag(
+    space: Space,
+    element: &BytesStart,
+    resolver: &NamespaceResolver,
+) -> Result<Tag, Unreadable> {
+    let found = Tag::of(space, element.local_name().as_ref());
+    let requires = (Some(&found).filter(|tag| matches!(tag, Tag::Choice)))
+        .and_then(|_| element.try_get_attribute("Requires").transpose())
+        .transpose()?;
+    let requires = match (requires, &found) {
+        (Some(requires), _) => requires.normalized_value(VERSION)?.into_owned(),
+        (None, Tag::Choice) => return Err(Unreadable::Shape),
+        (None, _) => return Ok(found),
+    };
+    let unread = PREFIX.find_iter(&requires).find(|prefix| {
+        let named = format!("{}:x", prefix.as_str());
+        let resolved = resolver.resolve_prefix(QName(&named).prefix(), false);
+        Space::of(&resolved) == Space::Other
+    });
+    Ok(unread.map_or(found, |_| Tag::Unread))
+}
+
+/// XML 1.0 §2.1: a document's end closes its every element, which the reader leaves unchecked.
+fn closed(reader: &NsReader<&[u8]>) -> Result<(), Unreadable> {
+    match reader.resolver().level() {
+        0 => Ok(()),
+        1.. => Err(Unreadable::Truncated),
+    }
 }
 
 /// `element`'s attribute `local` in `space`, unescaped.

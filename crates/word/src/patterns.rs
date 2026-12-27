@@ -1,9 +1,19 @@
 //! Word's grammars: OPC part names and relationships, Markdown's escapes, and [MS-DOC]'s fixed
 //! layouts.
 
-use grammar::{compile, compile_bytes};
 use regex::Regex;
 use std::sync::LazyLock;
+
+fn compile(pattern: &str) -> Regex {
+    // PROOF: literals the workflow compiles.
+    Regex::new(pattern).expect("a valid pattern")
+}
+
+/// `compile` over bytes, for a stream not yet known to be UTF-8.
+fn compile_bytes(pattern: &str) -> regex::bytes::Regex {
+    // PROOF: as `compile`.
+    regex::bytes::Regex::new(pattern).expect("a valid pattern")
+}
 
 /// An OPC relationship's type (ECMA-376 Part 2, §6.5), transitional or strict: what it links.
 pub(crate) static RELATIONSHIP: LazyLock<Regex> = LazyLock::new(|| {
@@ -28,6 +38,11 @@ pub(crate) static ITEM: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) static NON_ASCII: LazyLock<Regex> =
     LazyLock::new(|| compile(r"(?:%[89a-fA-F][0-9a-fA-F])+"));
 
+/// A character of private use, a symbol font's typed as text: nothing without its font.
+pub(crate) static PRIVATE: LazyLock<Regex> = LazyLock::new(|| compile(r"\p{Private_Use}"));
+/// A prefix of a `Requires` (Part 3, §7.6): names apart by XML's white space.
+pub(crate) static PREFIX: LazyLock<Regex> = LazyLock::new(|| compile(r"[^ \t\r\n]+"));
+
 /// What a document's text escapes wherever it stands (CommonMark §2.4), so none of it reads as
 /// this Markdown's own: `\`, so each backslash written escapes; `[`, which opens a link or an
 /// `[image n]` label; `|`, which parts a GFM table's cells.
@@ -35,12 +50,15 @@ const INLINE: &str = r"[\\\[|]";
 /// A CommonMark line ending (§2.1: `\n`, `\r` or both), with the white space around it.
 const BREAK: &str = r"(?<break>\s*[\r\n]\s*)";
 /// What a paragraph's text escapes: `INLINE`, and each line's leading marker of a block (§4, §5:
-/// a heading, setext underline, thematic break, quote, list item, code fence or HTML block).
+/// a heading, setext underline, thematic break, quote, list item, code fence or HTML block), a line
+/// begun as `BREAK` ends one.
 pub(crate) static FLOW: LazyLock<Regex> = LazyLock::new(|| {
     compile(&format!(
-        r"(?m){INLINE}|^(?<lead> {{0,3}}[0-9]{{0,9}})(?<marker>[#=*_>+`~<.)-])"
+        r"(?mR){INLINE}|^(?<lead> {{0,3}}[0-9]{{0,9}})(?<marker>[#=*_>+`~<.)-])"
     ))
 });
+/// What right after an image's `[image n]` would make it a link (§6.3) or a link's definition (§4.7).
+pub(crate) static AFTER_IMAGE: LazyLock<Regex> = LazyLock::new(|| compile(r"\A[(:]"));
 /// What a GFM cell's text escapes, `INLINE`, and the line breaks it parts once its row holds it
 /// on one line.
 pub(crate) static CELL: LazyLock<Regex> = LazyLock::new(|| compile(&format!(r"{INLINE}|{BREAK}")));

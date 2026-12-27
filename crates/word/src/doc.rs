@@ -167,9 +167,10 @@ enum Mark {
     Paragraph,
     /// A table cell's or row's end.
     Cell,
-    /// A line, page or section break.
+    /// A line, page, section or column break.
     Break,
-    /// A picture, drawn object, footnote or comment reference: no text of its own.
+    /// A picture, drawn object, footnote or comment reference, or a footnote separator (its short and
+    /// its whole line): no text of its own.
     Object,
     Character(char),
 }
@@ -182,8 +183,8 @@ impl Mark {
             '\u{15}' => Mark::FieldEnd,
             '\r' => Mark::Paragraph,
             '\u{07}' => Mark::Cell,
-            '\u{0B}' | '\u{0C}' => Mark::Break,
-            '\u{01}' | '\u{02}' | '\u{05}' | '\u{08}' => Mark::Object,
+            '\u{0B}' | '\u{0C}' | '\u{0E}' => Mark::Break,
+            '\u{01}'..='\u{05}' | '\u{08}' => Mark::Object,
             '\u{1E}' => Mark::Character('\u{2011}'),
             '\u{1F}' => Mark::Character('\u{AD}'),
             other => Mark::Character(other),

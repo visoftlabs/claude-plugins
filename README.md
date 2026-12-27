@@ -29,10 +29,14 @@ A stdio MCP server with one tool, `read_word`, taking a file's absolute path:
 
 - **`.docx`** (ECMA-376): the body, then headers, footers, footnotes, endnotes and comments, each
   as Markdown; tables as GFM tables (one nested in a cell as its cells' text), a text box after the
-  paragraph it is anchored in, tracked deletions and field instructions left out. Each raster image
-  (PNG, JPEG, GIF, WebP) follows the text, labelled `[image n]` where it sits. The document's own
-  `\`, `[` and `|`, and each line's leading marker of a block (`#`, `>`, `-`, `1.` and the rest),
-  are escaped (CommonMark §2.4), so none of its text reads as a label, link, table or block.
+  paragraph it is anchored in, tracked deletions and field instructions left out. An equation is one
+  line of text (`((1)/(2))`, `x_(i)^(2)`, `√(y)`, a cube root `√(3&y)`); a matrix, system, accent, bar, brace, box,
+  phantom, strike or script before its base is the word `(equation)`. An inserted symbol of the Symbol or Wingdings
+  font, a ticked box say, is Unicode's; one of Webdings, Wingdings 2 or 3, Zapf Dingbats, Monotype Sorts, MT Extra or
+  Marlett, or typed as text from any font's private use, is `�`. Each raster image (PNG, JPEG, GIF, WebP) follows the text, labelled
+  `[image n]` where it sits. The document's own `\`, `[` and `|`, each line's leading marker of a
+  block (`#`, `>`, `-`, `1.` and the rest), and a `(` or `:` right after an image, are escaped
+  (CommonMark §2.4), so none of its text reads as a label, link, table or block.
 - **`.doc`** (Word 97–2003, MS-DOC): each subdocument's text: body, footnotes, headers and footers,
   comments, endnotes and text boxes, cells apart by tabs, field instructions left out.
 
@@ -40,8 +44,7 @@ A file it can't read is the tool's error, which Claude reads and explains.
 
 ### Bounds
 
-- EMF, WMF, SVG and other vector images have no raster decoder here, so they are neither sent nor
-  read.
+- Images other than PNG, JPEG, GIF and WebP (EMF, WMF, SVG, BMP, TIFF) are neither sent, read nor marked.
 - A file larger than 64 MiB is refused unread.
 - A `.docx` is refused once what it inflates, each relationship's target counted by its resolved
   part name and each paragraph, table, row, cell and run it keeps by its size in memory (24 to
@@ -50,6 +53,14 @@ A file it can't read is the tool's error, which Claude reads and explains.
   and 2800 nested paragraphs fit a 2 MiB stack there and on x86_64 Linux; each read runs on its own
   8 MiB stack, not the main thread's, which Windows x64 sizes at 1 MiB. A paragraph, row or table
   holding nothing is left out as it ends.
+- **Read as if it were not there, or plainly:** automatic numbers, a contract's clause numbers among
+  them, which Word keeps apart from the text, are left out, and so is whether a legacy form's box
+  (`FORMCHECKBOX`) is ticked or which entry its list (`FORMDROPDOWN`) shows, a chart's, SmartArt's or embedded
+  file's (`altChunk`) text, and alternate content (ISO 29500-3, §7.6) that requires what is not
+  read here and has no fallback; hidden text is read as any other, a raised or
+  lowered character as one on the line (10⁶ as 106, m² as m2), a deleted matrix or accent as `(equation)`, and a `.doc`'s inserted symbol as `(`.
+- A `.docx` with a part cut off within an element or before its first, an unbound prefix, or two relationships of
+  one id is refused.
 - A `.docx` part's name matches its zip item's whatever its ASCII letters' case and however its
   non-ASCII characters are escaped (ECMA-376 Part 2, §6.2.2.3, §7.3.5); a package in which two
   items' names match so is refused. A target the package lacks, or one an internal relationship gives a
@@ -68,7 +79,6 @@ A file it can't read is the tool's error, which Claude reads and explains.
 | `plugins/word-read/` | The plugin's manifest and `.mcp.json`, zipped beside its server. |
 | `crates/word/`       | Word documents as text, `.docx` and `.doc`.                     |
 | `crates/word-read/`  | The MCP server, and its workflow test over `tests/files/`.      |
-| `crates/grammar/`    | Typed regex grammars, and check digits these crates do not use. |
 | `Containerfile`      | `check`, the zip (`release`), test `files`.                     |
 
 The zip's `server/` holds a universal macOS binary, `word-read`, and a Windows x64 one, `word-read.exe`; the
@@ -146,7 +156,8 @@ the last step below. So a pin names only what is published already.
 
 1. Bump `version` in the plugin's `.claude-plugin/plugin.json` (Claude updates a plugin when its
    version changes), push, and see CI green.
-2. Tag that commit `v<version>` and push the tag: `release.yaml` publishes the zip.
+2. Tag that commit `v<version>` and push the tag: `release.yaml` runs `ci` on it, then publishes the
+   zip.
 3. Pin it: in `marketplace.json`, that tag's URL and the zip's sha256, which `gh release view
    v<version> --json assets --jq '.assets[].digest'` prints; push, and see CI green.
 4. Install it once from the pinning commit in Claude Code on macOS and Claude Desktop on macOS and

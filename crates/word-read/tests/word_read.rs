@@ -2,6 +2,7 @@
 //! the files LibreOffice wrote from `files/document.fodt`.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -243,6 +244,126 @@ fn reads_as_source_says(program: &Path) {
         "<w:p><w:r><w:t># Heading</w:t><w:br/><w:t>1. item</w:t><w:br/><w:t>| --- |</w:t></w:r></w:p>",
         r"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>[image 1] \</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
     ));
+    // Text right after an image that would make its label a link or a link's definition; then a line
+    // a carriage return ends.
+    let captioned = body(&format!(
+        "<w:p><w:r>{0}<w:t>(https://a.test) pay</w:t></w:r></w:p><w:p><w:r>{0}<w:t>: Signed</w:t></w:r></w:p><w:p><w:r><w:t>a&#13;# b</w:t></w:r></w:p>",
+        image("rId1"),
+    ));
+    let captioned_links = relationships(&[("image", "media/a.png")]);
+    // A part cut off between its elements, and a relationships part cut off so.
+    let cut = paragraph("<w:t>within 12 days</w:t>").replace("</w:body></w:document>", "");
+    let cut_links = relationships(&[("header", "header1.xml")]).replace("</Relationships>", "");
+    // Ticked and empty boxes, a Greek letter, a symbol of a font no table holds, one of a text font.
+    let symbols = paragraph(concat!(
+        r#"<w:sym w:font="Wingdings" w:char="F0FE"/><w:sym w:font="Wingdings" w:char="F0A8"/>"#,
+        r#"<w:sym w:font="Symbol" w:char="F061"/><w:sym w:font="Webdings" w:char="F061"/>"#,
+        r#"<w:sym w:font="ZapfDingbats" w:char="0034"/><w:sym w:font="Wingdings"/>"#,
+        r#"<w:sym w:font="Wingdings 2" w:char="0052"/><w:sym w:font="Arial" w:char="2022"/>"#,
+        // One typed as text, a tab to the margin, and a watermark's words.
+        r#"<w:t>&#xF0FE; 12</w:t><w:ptab/><w:t>2026 </w:t>"#,
+        r#"<w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textpath string="DRAFT"/></v:shape></w:pict>"#,
+    ));
+    // Equations (Part 1, §22.1): a half, a power with an index, a root, a sum, a binomial in its
+    // delimiters, an interval, a limit, and a matrix, which no line writes.
+    let equations: String = [
+        "<m:f><m:num>1</m:num><m:den>2</m:den></m:f>",
+        "<m:sSubSup><m:e>x</m:e><m:sub>i</m:sub><m:sup>2</m:sup></m:sSubSup>",
+        // A half after a number, and a fraction's square.
+        "<m:e>2</m:e><m:f><m:num>1</m:num><m:den>2</m:den></m:f>",
+        "<m:sSup><m:e><m:f><m:num>2</m:num><m:den>3</m:den></m:f></m:e><m:sup>2</m:sup></m:sSup>",
+        "<m:rad><m:deg/><m:e>y</m:e></m:rad>",
+        "<m:rad><m:deg>3</m:deg><m:e>y</m:e></m:rad>",
+        // One not filled in, closed all the same, and a fraction deleted with its signs.
+        "<m:rad><m:deg>3</m:deg><m:e/></m:rad><m:e>+1</m:e>",
+        "<m:e>7</m:e><m:f><m:fPr><m:ctrlPr><w:del/></m:ctrlPr></m:fPr><m:num/><m:den/></m:f>",
+        // Two of one paragraph.
+        "<m:oMathPara><m:oMath><m:e>x=1</m:e></m:oMath><m:oMath><m:e>2y=3</m:e></m:oMath></m:oMathPara>",
+        r#"<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub>i</m:sub><m:sup/><m:e>a</m:e></m:nary>"#,
+        r#"<m:d><m:e><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>n</m:num><m:den>k</m:den></m:f></m:e></m:d>"#,
+        r#"<m:d><m:dPr><m:begChr m:val="["/><m:sepChr m:val=";"/></m:dPr><m:e>0</m:e><m:e>1</m:e></m:d>"#,
+        "<m:func><m:fName><m:limLow><m:e>lim</m:e><m:lim>n</m:lim></m:limLow></m:fName><m:e>b</m:e></m:func>",
+        "<m:m><m:mr><m:e>z</m:e></m:mr></m:m>",
+        "<m:sPre><m:sub>6</m:sub><m:sup>14</m:sup><m:e>C</m:e></m:sPre>",
+    ]
+    .iter()
+    .map(|equation| {
+        let runs = Regex::new(r">([^<>]+)<").unwrap();
+        let equation = runs.replace_all(equation, "><m:r><m:t>$1</m:t></m:r><");
+        format!(
+            r#"<w:p><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">{equation}</m:oMath></w:p>"#
+        )
+    })
+    .collect();
+    let equations = body(&equations);
+    // Part 3, §7.6: ink is not read here, so its fallback is; a shape is, so its choice is.
+    let alternate = |namespace: &str, choice: &str, fallback: &str| {
+        format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:n="http://schemas.microsoft.com/office/word/2010/{namespace}"><mc:Choice Requires="n">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#
+        )
+    };
+    let alternates = paragraph(&format!(
+        "{}{}",
+        alternate("wordprocessingInk", "<n:ink/>", "<w:t>Inked</w:t>"),
+        alternate(
+            "wordprocessingShape",
+            "<w:t> shaped</w:t>",
+            "<w:t>unread</w:t>"
+        ),
+    ));
+    // Parts that hide their text: a prefix bound to nothing, no element at all, two targets of one id, and a
+    // choice that names nothing it requires (Part 3, §7.6).
+    let hidden = |name: &str, main: String, links: String| {
+        package(
+            name,
+            MAIN,
+            &mut [
+                (MAIN, &mut main.as_bytes()),
+                ("word/_rels/document.xml.rels", &mut links.as_bytes()),
+                ("word/header1.xml", &mut header.as_bytes()),
+                ("word/header2.xml", &mut header.as_bytes()),
+            ],
+        )
+    };
+    let whole = paragraph("<w:t>Hidden</w:t>");
+    let unbound = whole.replace("xmlns:w=", "xmlns:u=");
+    let shared = relationships(&[("header", "header1.xml"), ("header", "header2.xml")]);
+    let shared = shared.replace("rId2", "rId1");
+    let free = alternate("wordprocessingInk", "<w:t>A</w:t>", "<w:t>B</w:t>");
+    let free = paragraph(&free.replace(r#" Requires="n""#, ""));
+    let hiding = [
+        hidden("unbound.docx", unbound, relationships(&[])),
+        hidden("nothing.docx", String::new(), relationships(&[])),
+        hidden("unlinked.docx", whole.clone(), String::new()),
+        hidden("shared.docx", whole, shared),
+        hidden("free.docx", free, relationships(&[])),
+    ];
+    let [unbound, nothing, unlinked, shared, free] = hiding;
+    // Two items of one name, which no writer here makes: the second renamed in the package's bytes.
+    let doubled = || {
+        let twin = "word/document.xmk";
+        let path = package(
+            "doubled.docx",
+            MAIN,
+            &mut [
+                (MAIN, &mut paragraph("<w:t>First</w:t>").as_bytes()),
+                (twin, &mut paragraph("<w:t>Second</w:t>").as_bytes()),
+            ],
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let renamed = regex::bytes::Regex::new(twin).unwrap();
+        std::fs::write(&path, renamed.replace_all(&bytes, MAIN.as_bytes())).unwrap();
+        path
+    };
+    // Its body's first letters as Word's column break and two footnote separators.
+    let marked = || {
+        let bytes = std::fs::read(files.join("document.doc")).unwrap();
+        let wide = regex::bytes::Regex::new(r"(?-u)B\x00e\x00f\x00").unwrap();
+        let path = dir.path().join("marked.doc");
+        let marks = b"\x0E\x00\x03\x00\x04\x00".as_slice();
+        std::fs::write(&path, wide.replace_all(&bytes, marks)).unwrap();
+        path
+    };
     let escaped = paragraph("<w:t>Escaped</w:t>");
     // README's bound on nesting: 512 elements deep read, 513 refused.
     let nest = |paragraphs: usize| {
@@ -287,6 +408,19 @@ fn reads_as_source_says(program: &Path) {
         backslash,
         unreserved,
         based,
+        captioned,
+        cut,
+        uncut,
+        symbols,
+        equations,
+        alternates,
+        doubled,
+        marked,
+        unbound,
+        nothing,
+        unlinked,
+        shared,
+        free,
     ] = read(
         program,
         &[
@@ -394,6 +528,45 @@ fn reads_as_source_says(program: &Path) {
                     (&based_rels, &mut based_links.as_bytes()),
                 ],
             ),
+            package(
+                "captioned.docx",
+                MAIN,
+                &mut [
+                    (MAIN, &mut captioned.as_bytes()),
+                    (
+                        "word/_rels/document.xml.rels",
+                        &mut captioned_links.as_bytes(),
+                    ),
+                    ("word/media/a.png", &mut picture.as_slice()),
+                ],
+            ),
+            package("cut.docx", MAIN, &mut [(MAIN, &mut cut.as_bytes())]),
+            package(
+                "uncut.docx",
+                MAIN,
+                &mut [
+                    (MAIN, &mut escaped.as_bytes()),
+                    ("word/_rels/document.xml.rels", &mut cut_links.as_bytes()),
+                ],
+            ),
+            package("symbols.docx", MAIN, &mut [(MAIN, &mut symbols.as_bytes())]),
+            package(
+                "equations.docx",
+                MAIN,
+                &mut [(MAIN, &mut equations.as_bytes())],
+            ),
+            package(
+                "alternates.docx",
+                MAIN,
+                &mut [(MAIN, &mut alternates.as_bytes())],
+            ),
+            doubled(),
+            marked(),
+            unbound,
+            nothing,
+            unlinked,
+            shared,
+            free,
         ],
     )
     .try_into()
@@ -476,6 +649,38 @@ fn reads_as_source_says(program: &Path) {
         "| \\[image 1] \\\\ |\n| --- |",
     ];
     assert_eq!(markdown["content"], text(&markdown_text.join("\n\n")));
+    assert_eq!(
+        captioned["content"],
+        pictured("[image 1]\\(https://a.test) pay\n\n[image 1]\\: Signed\n\na\r\\# b")
+    );
+    assert_eq!(
+        symbols["content"],
+        text("🗹🞎α\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}•\u{FFFD} 12\t2026 DRAFT")
+    );
+    let equations_text = [
+        " ((1)/(2))",
+        "x_(i)^(2)",
+        "2 ((1)/(2))",
+        " ((2)/(3))^(2)",
+        "√(y)",
+        "√(3&y)",
+        "√(3&)+1",
+        "7",
+        "x=1\n2y=3",
+        "∑_(i)a",
+        "( ((n) over (k)))",
+        r"\[0;1)",
+        "lim_(n)(b)",
+        "(equation)",
+        "(equation)",
+    ];
+    assert_eq!(equations["content"], text(&equations_text.join("\n\n")));
+    assert_eq!(alternates["content"], text("Inked shaped"));
+    let marked = marked["content"][0]["text"].as_str().unwrap();
+    assert!(
+        marked.starts_with("Zażółć gęślą jaźń.\n\nore  after.\n"),
+        "{marked}"
+    );
     // A file it cannot read is the tool's error, which Claude reads, not the protocol's.
     let refused = [
         &unnamed,
@@ -488,6 +693,14 @@ fn reads_as_source_says(program: &Path) {
         &backslash,
         &unreserved,
         &based,
+        &cut,
+        &uncut,
+        &doubled,
+        &unbound,
+        &nothing,
+        &unlinked,
+        &shared,
+        &free,
     ];
     for refused in refused {
         assert_eq!(refused["isError"], true, "{refused}");
@@ -500,5 +713,10 @@ fn reads_as_source_says(program: &Path) {
         said(&deep).contains(" is no Word document that reads: its elements nest deeper than ")
     );
     assert!(said(&oversized).contains(" is larger than 67108864 bytes"));
-    assert!(said(&equivalent).contains(" is no Word document that reads: two of its items "));
+    for doubled in [&equivalent, &doubled] {
+        assert!(said(doubled).contains(" is no Word document that reads: two of its items "));
+    }
+    for cut in [&cut, &uncut] {
+        assert!(said(cut).contains(" is no Word document that reads: a part ends within "));
+    }
 }

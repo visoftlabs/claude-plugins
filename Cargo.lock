@@ -399,15 +399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "grammar"
-version = "0.0.0"
-dependencies = [
- "regex",
- "serde",
- "thiserror",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1477,7 +1468,6 @@ version = "0.0.0"
 dependencies = [
  "cfb",
  "encoding_rs",
- "grammar",
  "image",
  "percent-encoding",
  "quick-xml",
@@ -1492,6 +1482,7 @@ name = "word-read"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "regex",
  "rmcp",
  "serde",
  "serde_json",

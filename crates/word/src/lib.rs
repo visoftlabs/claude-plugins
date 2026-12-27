@@ -6,3 +6,4 @@ pub mod doc;
 pub mod docx;
 mod field;
 mod patterns;
+mod symbol;

@@ -23,8 +23,6 @@ base64 = "0.23.1"
 cfb = "0.17.0"
 # A `.doc`'s cp1252 and UTF-16LE pieces, by the WHATWG Encoding Standard (Mozilla's).
 encoding_rs = "0.8.44"
-# Typed grammars and check digits.
-grammar = { path = "crates/grammar" }
 # The four formats a client sends; the defaults add native AV1 code and decoders we never read.
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 percent-encoding = "2.3.2"

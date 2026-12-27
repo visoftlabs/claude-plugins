@@ -8,7 +8,6 @@ workspace = true
 [dependencies]
 cfb.workspace = true
 encoding_rs.workspace = true
-grammar.workspace = true
 image.workspace = true
 percent-encoding.workspace = true
 quick-xml.workspace = true
