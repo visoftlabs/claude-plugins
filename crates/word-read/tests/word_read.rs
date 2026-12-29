@@ -265,7 +265,7 @@ fn reads_as_source_says(program: &Path) {
     // a number a line opens with is none, and stays whole for whoever reads it next.
     let markdown = body(concat!(
         r"<w:p><w:r><w:t>[image 1] [a](b) \| c</w:t></w:r></w:p>",
-        "<w:p><w:r><w:t># Heading</w:t><w:br/><w:t>1. item</w:t><w:br/><w:t>601-202-303</w:t><w:br/><w:t>- item</w:t><w:br/><w:t>| --- |</w:t></w:r></w:p>",
+        "<w:p><w:r><w:t># Heading</w:t><w:br/><w:t>1. item</w:t><w:br/><w:t>601-202-303</w:t><w:br/><w:t>30-001 Kraków</w:t><w:br/><w:t>12.05.1985 r.</w:t><w:br/><w:t>- item</w:t><w:br/><w:t>| --- |</w:t></w:r></w:p>",
         r"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>[image 1] [↑] \</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
     ));
     // Text right after an image that would make its label a link or a link's definition; then a line
@@ -688,7 +688,7 @@ fn reads_as_source_says(program: &Path) {
     assert_eq!(vector["content"], text("Seal: [image]"));
     let markdown_text = [
         r"\[image 1] \[a](b) \\\| c",
-        "\\# Heading\n1\\. item\n601-202-303\n\\- item\n\\| --- \\|",
+        "\\# Heading\n1\\. item\n601-202-303\n30-001 Kraków\n12.05.1985 r.\n\\- item\n\\| --- \\|",
         "| \\[image 1] \\[↑] \\\\ |\n| --- |",
     ];
     assert_eq!(markdown["content"], text(&markdown_text.join("\n\n")));
