@@ -28,15 +28,15 @@ Then hand Claude a `.docx` or `.doc` by its path; it calls `read_word`.
 A stdio MCP server with one tool, `read_word`, taking a file's absolute path:
 
 - **`.docx`** (ECMA-376): the body, then headers, footers, footnotes, endnotes and comments, each
-  as Markdown; tables as GFM tables (one nested in a cell as its cells' text), a text box after the
-  paragraph it is anchored in, tracked deletions and field instructions left out. An equation is one
+  as Markdown; tables as GFM tables (one nested in a cell as its cells' text), each column a merged
+  cell goes on in marked `[←]` and each row `[↑]`, a text box after the paragraph it is anchored in, tracked deletions and field instructions left out. An equation is one
   line of text (`((1)/(2))`, `x_(i)^(2)`, `√(y)`, a cube root `√(3&y)`); a matrix, system, accent, bar, brace, box,
   phantom, strike or script before its base is the word `(equation)`. An inserted symbol of the Symbol or Wingdings
   font, a ticked box say, is Unicode's; one of Webdings, Wingdings 2 or 3, Zapf Dingbats, Monotype Sorts, MT Extra or
   Marlett, or typed as text from any font's private use, is `�`. Each raster image (PNG, JPEG, GIF, WebP) follows the text, labelled
-  `[image n]` where it sits. The document's own `\`, `[` and `|`, each line's leading marker of a
-  block (`#`, `>`, `-`, `1.` and the rest), and a `(` or `:` right after an image, are escaped
-  (CommonMark §2.4), so none of its text reads as a label, link, table or block.
+  `[image n]` where it sits; any other image is `[image]`. The document's own `\`, `[` and `|`, each line's leading marker of a
+  block (`#`, `>`, `- `, `1. ` and the rest, never the digits of `601-202-303`), and a `(` or `:` right after an image, are escaped
+  (CommonMark §2.4), so none of its text reads as a label, mark, link, table or block.
 - **`.doc`** (Word 97–2003, MS-DOC): each subdocument's text: body, footnotes, headers and footers,
   comments, endnotes and text boxes, cells apart by tabs, field instructions left out.
 
@@ -44,7 +44,9 @@ A file it can't read is the tool's error, which Claude reads and explains.
 
 ### Bounds
 
-- Images other than PNG, JPEG, GIF and WebP (EMF, WMF, SVG, BMP, TIFF) are neither sent, read nor marked.
+- Images other than PNG, JPEG, GIF and WebP (EMF, WMF, SVG, BMP, TIFF) are neither sent nor read, only marked; one
+  the package links but does not hold, and any image of a `.doc`, is not marked either.
+- The columns a table's row leaves out before or after its cells (`gridBefore`, `gridAfter`) are not marked.
 - A file larger than 64 MiB is refused unread.
 - A `.docx` is refused once what it inflates, each relationship's target counted by its resolved
   part name and each paragraph, table, row, cell and run it keeps by its size in memory (24 to
@@ -128,8 +130,8 @@ reads `tests/files/` through the built server over MCP; this source builds the s
 zip twice on `linux/amd64`; on each of those four systems, that zip's server, unpacked with its modes,
 passes the same workflow test; and the zip `marketplace.json` pins is published, of that sha256, and
 attested as built by `release.yaml`. The pin and the source are apart: between releases the source is
-ahead of what Claude installs. A release (`release.yaml`) builds the zip of its tag's commit, attests
-its provenance and publishes it; the repository's immutable releases keep its tag and asset from
+ahead of what Claude installs. A release (`release.yaml`) runs `ci` on its tag's commit, attests
+the zip those four systems ran and publishes it; the repository's immutable releases keep its tag and asset from
 moving.
 
 **Trusted:** the Rust toolchain, zig and cargo-zigbuild at their pinned versions, the crates in
@@ -145,8 +147,7 @@ first install (Release).
 
 **Holes:** the test files come from LibreOffice only, and CI does not rebuild them from
 `document.fodt`; `marketplace.json`'s other fields and `plugin.json`'s other than `version` are read
-by Claude alone, not by CI; two bounds above have no test: a vector image left unread, and a `.doc` older than
-Word 97 or encrypted; and the escapes leave emphasis, code spans, inline HTML and entity references
+by Claude alone, not by CI; one bound above has no test, a `.doc` older than Word 97 or encrypted; and the escapes leave emphasis, code spans, inline HTML and entity references
 as the document wrote them, and a paragraph it indents four columns reads as code.
 
 ## Release
@@ -157,7 +158,7 @@ the last step below. So a pin names only what is published already.
 1. Bump `version` in the plugin's `.claude-plugin/plugin.json` (Claude updates a plugin when its
    version changes), push, and see CI green.
 2. Tag that commit `v<version>` and push the tag: `release.yaml` runs `ci` on it, then publishes the
-   zip.
+   zip it tested.
 3. Pin it: in `marketplace.json`, that tag's URL and the zip's sha256, which `gh release view
    v<version> --json assets --jq '.assets[].digest'` prints; push, and see CI green.
 4. Install it once from the pinning commit in Claude Code on macOS and Claude Desktop on macOS and

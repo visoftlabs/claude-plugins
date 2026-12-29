@@ -1,7 +1,7 @@
 name: release
 
-# A tag `v<version>`, `plugin.json`'s: the zip built from source, attested, and published as the
-# release's asset, which a later commit's `marketplace.json` pins.
+# A tag `v<version>`, `plugin.json`'s: the zip `ci` built from it and ran, attested, and published
+# as the release's asset, which a later commit's `marketplace.json` pins.
 on:
   push:
     tags: ["v*"]
@@ -16,7 +16,7 @@ jobs:
   release:
     needs: ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 5
     permissions:
       contents: write
       id-token: write
@@ -26,7 +26,10 @@ jobs:
         with:
           persist-credentials: false
       - run: test "$GITHUB_REF_NAME" = "v$(jq --raw-output .version plugins/word-read/.claude-plugin/plugin.json)"
-      - run: docker build --file Containerfile --target release --output type=local,dest=target/plugin .
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin
+          path: target/plugin
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: target/plugin/word-read.zip

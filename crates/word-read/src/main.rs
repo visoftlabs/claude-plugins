@@ -23,12 +23,12 @@ use word::{doc, docx};
 /// thread reads one document at a time. Measured (release, arm64 Mac), the costliest is one
 /// paragraph or table cell of 96 MiB of `\`, escaped twice over (Markdown, then JSON): 874 MiB;
 /// floods of empty or one-letter paragraphs, rows and cells, each element kept charged, peaked at
-/// 103 to 290 MiB (1.1 to 1.5 GiB uncharged); a 100 MiB relationship target at 519 MiB, a 100 MiB
+/// 103 to 290 MiB; a 100 MiB relationship target at 519 MiB, a 100 MiB
 /// image at 377 MiB.
 const UNZIPPED: u64 = 96 << 20;
 
 /// A document's Markdown: each byte kept is escaped into two at most, and each element, kept at 24 bytes
-/// or more, adds fewer than 24 (a cell's marks, a label), so only a defect passes it.
+/// or more, adds fewer than 24 (a cell's marks, an image's label), so only a defect passes it.
 const MARKDOWN: usize = 2 * UNZIPPED as usize;
 
 /// Policy: a file's bound, 64 MiB, read no further, holding a `.doc`'s read, which no inflation
@@ -118,7 +118,7 @@ struct Reader;
 impl Reader {
     #[tool(
         name = "read_word",
-        description = "Read a Word document (.docx or .doc) at an absolute path: its text as Markdown, then each image it embeds."
+        description = "Read a Word document (.docx or .doc) at an absolute path: its text as Markdown, then each image it embeds. In a .docx, [image] marks an image it cannot show; in its tables, [←] and [↑] mark a cell merged with the one to its left or above."
     )]
     fn read(&self, Parameters(Read { path }): Parameters<Read>) -> CallToolResult {
         let read = thread::scope(|scope| {

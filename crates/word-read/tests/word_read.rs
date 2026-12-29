@@ -18,7 +18,7 @@ use std::{
 const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mM4o6QERwzEcQDE4xEBiJHuEAAAAABJRU5ErkJggg==";
 
 /// Calibrated on an arm64 Mac: an answer's bound, well above the slowest here (2.6 s, `fields` in a
-/// debug build), well below `fields` read through a field stack scanned per character (75 s, release).
+/// debug build), well below `fields` read in time quadratic in its fields (75 s, release).
 const ANSWER: Duration = Duration::from_secs(30);
 
 /// A generated package's main document.
@@ -238,11 +238,35 @@ fn reads_as_source_says(program: &Path) {
         cell("e"),
         cell("f&#13;g"),
     ));
-    // Text that would read as a label, a link, a table, a heading or a list, were it not escaped.
+    // A header cell over two columns, one over two rows, and one of the older form; what a tracked
+    // change says a cell was is no merge, and a table nested in a cell has no columns to keep.
+    let merged = |properties: &str, text: &str| {
+        format!("<w:tc><w:tcPr>{properties}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>")
+    };
+    let spans = body(&format!(
+        "<w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}<w:tc><w:tbl><w:tr>{}{}</w:tr></w:tbl></w:tc></w:tr><w:tr>{}{}{}</w:tr></w:tbl>",
+        merged(r#"<w:gridSpan w:val="2"/>"#, "Rent"),
+        cell("Due"),
+        merged(r#"<w:vMerge w:val="restart"/>"#, "May"),
+        merged(
+            r#"<w:tcPrChange><w:tcPr><w:gridSpan w:val="3"/><w:vMerge/></w:tcPr></w:tcPrChange>"#,
+            "1200",
+        ),
+        merged(r#"<w:gridSpan w:val="2"/>"#, "the"),
+        cell("5th"),
+        merged("<w:vMerge/>", ""),
+        merged(r#"<w:hMerge w:val="restart"/>"#, "paid"),
+        merged(r#"<w:hMerge w:val="continue"/>"#, ""),
+    ));
+    // A drawing no raster decoder reads, where it sits.
+    let vector = paragraph(&format!("<w:t>Seal: </w:t>{}", image("rId1")));
+    let vector_links = relationships(&[("image", "media/a.emf")]);
+    // Text that would read as a label, a link, a table, a heading or a list, were it not escaped;
+    // a number a line opens with is none, and stays whole for whoever reads it next.
     let markdown = body(concat!(
         r"<w:p><w:r><w:t>[image 1] [a](b) \| c</w:t></w:r></w:p>",
-        "<w:p><w:r><w:t># Heading</w:t><w:br/><w:t>1. item</w:t><w:br/><w:t>| --- |</w:t></w:r></w:p>",
-        r"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>[image 1] \</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        "<w:p><w:r><w:t># Heading</w:t><w:br/><w:t>1. item</w:t><w:br/><w:t>601-202-303</w:t><w:br/><w:t>- item</w:t><w:br/><w:t>| --- |</w:t></w:r></w:p>",
+        r"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>[image 1] [↑] \</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
     ));
     // Text right after an image that would make its label a link or a link's definition; then a line
     // a carriage return ends.
@@ -404,6 +428,8 @@ fn reads_as_source_says(program: &Path) {
         hosted,
         nested,
         tables,
+        spans,
+        vector,
         markdown,
         backslash,
         unreserved,
@@ -504,6 +530,16 @@ fn reads_as_source_says(program: &Path) {
             ),
             package("nested.docx", MAIN, &mut [(MAIN, &mut nested.as_bytes())]),
             package("tables.docx", MAIN, &mut [(MAIN, &mut tables.as_bytes())]),
+            package("spans.docx", MAIN, &mut [(MAIN, &mut spans.as_bytes())]),
+            package(
+                "vector.docx",
+                MAIN,
+                &mut [
+                    (MAIN, &mut vector.as_bytes()),
+                    ("word/_rels/document.xml.rels", &mut vector_links.as_bytes()),
+                    ("word/media/a.emf", &mut b"\x01\0\0\0 EMF".as_slice()),
+                ],
+            ),
             package(
                 "markdown.docx",
                 MAIN,
@@ -643,10 +679,17 @@ fn reads_as_source_says(program: &Path) {
         tables["content"],
         text("| a\\|b c\\|d e | f g |\n| --- | --- |")
     );
+    assert_eq!(
+        spans["content"],
+        text(
+            "| Rent | [←] | Due |\n| --- | --- | --- |\n| May | 1200 | the 5th |\n| [↑] | paid | [←] |"
+        )
+    );
+    assert_eq!(vector["content"], text("Seal: [image]"));
     let markdown_text = [
         r"\[image 1] \[a](b) \\\| c",
-        "\\# Heading\n1\\. item\n\\| --- \\|",
-        "| \\[image 1] \\\\ |\n| --- |",
+        "\\# Heading\n1\\. item\n601-202-303\n\\- item\n\\| --- \\|",
+        "| \\[image 1] \\[↑] \\\\ |\n| --- |",
     ];
     assert_eq!(markdown["content"], text(&markdown_text.join("\n\n")));
     assert_eq!(

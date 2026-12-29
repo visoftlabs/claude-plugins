@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # `release` runs it on the tag's commit before it publishes for good.
+  # `release` runs it on the tag's commit, then publishes the zip it tested.
   workflow_call:
 
 permissions:
@@ -32,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --file Containerfile --target release --output type=local,dest=target/plugin .
-      # Kept before the second build: `platforms` runs it.
+      # Kept before the second build: `platforms` runs it, and a release publishes it.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plugin

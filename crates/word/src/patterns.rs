@@ -44,17 +44,18 @@ pub(crate) static PRIVATE: LazyLock<Regex> = LazyLock::new(|| compile(r"\p{Priva
 pub(crate) static PREFIX: LazyLock<Regex> = LazyLock::new(|| compile(r"[^ \t\r\n]+"));
 
 /// What a document's text escapes wherever it stands (CommonMark §2.4), so none of it reads as
-/// this Markdown's own: `\`, so each backslash written escapes; `[`, which opens a link or an
-/// `[image n]` label; `|`, which parts a GFM table's cells.
+/// this Markdown's own: `\`, so each backslash written escapes; `[`, which opens a link or
+/// a mark of the reader's own; `|`, which parts a GFM table's cells.
 const INLINE: &str = r"[\\\[|]";
 /// A CommonMark line ending (§2.1: `\n`, `\r` or both), with the white space around it.
 const BREAK: &str = r"(?<break>\s*[\r\n]\s*)";
 /// What a paragraph's text escapes: `INLINE`, and each line's leading marker of a block (§4, §5:
 /// a heading, setext underline, thematic break, quote, list item, code fence or HTML block), a line
-/// begun as `BREAK` ends one.
+/// begun as `BREAK` ends one. A list's marker is one only before a space or the line's end (§5.2),
+/// so a number a line opens with stays as written: `601-202-303`, `30-001`, `12.05.1985`, `+48`.
 pub(crate) static FLOW: LazyLock<Regex> = LazyLock::new(|| {
     compile(&format!(
-        r"(?mR){INLINE}|^(?<lead> {{0,3}}[0-9]{{0,9}})(?<marker>[#=*_>+`~<.)-])"
+        r"(?mR){INLINE}|^(?<lead> {{0,3}})(?<marker>[#=*_>`~<]|[+-](?:[ \t-]|$))|^(?<number> {{0,3}}[0-9]{{1,9}})(?<delimiter>[.)](?:[ \t]|$))"
     ))
 });
 /// What right after an image's `[image n]` would make it a link (§6.3) or a link's definition (§4.7).

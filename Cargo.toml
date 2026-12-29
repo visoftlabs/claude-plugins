@@ -44,7 +44,7 @@ word = { path = "crates/word" }
 # (ECMA-376 Part 2, §8.4); zlib-rs inflates in Rust.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-# The binaries are committed: one unit, linked whole and stripped, is the smallest.
+# The binaries are downloaded: one unit, linked whole and stripped, is the smallest.
 [profile.release]
 lto = true
 codegen-units = 1

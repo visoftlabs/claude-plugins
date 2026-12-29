@@ -26,8 +26,7 @@ use url::Url;
 use zip::{ZipArchive, result::ZipError};
 
 /// Calibrated: a transcript recurses into each open paragraph and table; on 2 MiB, a spawned
-/// thread's default stack and below a main thread's (8 MiB on macOS, 16 MiB in the released binaries,
-/// as zig links them), 2800 nested paragraphs fit and 3000 overflow it (measured, release, on arm64
+/// thread's default stack, 2800 nested paragraphs fit and 3000 overflow it (measured, release, on arm64
 /// macOS and x86_64 Linux), and nested tables fit 3000 elements and overflow at 9000 (arm64).
 const DEPTH: usize = 512;
 
@@ -96,7 +95,34 @@ enum Block {
     Table(Vec<Row>),
 }
 
-type Row = Vec<Vec<Block>>;
+type Row = Vec<Cell>;
+
+/// A table cell: its blocks, and the merged cell it goes on with, if any.
+struct Cell {
+    merged: Merged,
+    blocks: Vec<Block>,
+}
+
+/// Whether a cell goes on with the one it is merged with: GFM joins none, so each stands, marked
+/// behind the `[` its own text never opens with unescaped.
+#[derive(Clone, Copy)]
+enum Merged {
+    Alone,
+    /// With the cell on its left (Part 1, §17.4, `gridSpan`; Part 4, `hMerge`).
+    Left,
+    /// With the cell above (Part 1, §17.4, `vMerge`).
+    Above,
+}
+
+impl Merged {
+    fn mark(self) -> &'static str {
+        match self {
+            Merged::Alone => "",
+            Merged::Left => "[←]",
+            Merged::Above => "[↑]",
+        }
+    }
+}
 
 enum Piece {
     Text(String),
@@ -107,7 +133,7 @@ enum Piece {
 /// An embedded image, as its bytes decode.
 enum Picture {
     Raster(ImageFormat, Vec<u8>),
-    /// EMF, WMF, SVG and the rest no raster decoder reads, so no text of theirs is read (README, Bounds).
+    /// EMF, WMF, SVG and the rest no raster decoder reads: marked `[image]` where it sits.
     Unread,
 }
 
@@ -155,7 +181,7 @@ impl Document {
             .map(|(at, picture)| {
                 let text = match picture {
                     Picture::Raster(..) => given.next().ok_or(Mismatch)?,
-                    Picture::Unread => String::new(),
+                    Picture::Unread => "[image]".to_owned(),
                 };
                 Ok((*at, text))
             })
@@ -207,7 +233,8 @@ impl Render<'_> {
                     self.item(place, |render| render.table(rows))?;
                 }
                 (Block::Table(rows), Place::Cell(_)) => {
-                    (rows.iter().flatten()).try_for_each(|cell| self.blocks(cell, place))?;
+                    (rows.iter().flatten())
+                        .try_for_each(|cell| self.blocks(&cell.blocks, place))?;
                 }
             }
         }
@@ -303,12 +330,13 @@ impl Render<'_> {
         Ok(())
     }
 
-    fn row(&mut self, cells: &[Vec<Block>]) -> Result<(), Long> {
+    fn row(&mut self, cells: &[Cell]) -> Result<(), Long> {
         self.push("|")?;
         for cell in cells {
             self.push(" ")?;
             let start = self.out.len();
-            self.blocks(cell, Place::Cell(start))?;
+            self.push(cell.merged.mark())?;
+            self.blocks(&cell.blocks, Place::Cell(start))?;
             self.push(" |")?;
         }
         Ok(())
@@ -321,10 +349,12 @@ struct Escape;
 
 impl Replacer for Escape {
     fn replace_append(&mut self, found: &Captures<'_>, out: &mut String) {
-        match (found.name("break"), found.name("marker")) {
+        let marked = (found.name("lead").zip(found.name("marker")))
+            .or_else(|| found.name("number").zip(found.name("delimiter")));
+        match (found.name("break"), marked) {
             (Some(_), _) => out.push(' '),
-            (None, Some(marker)) => {
-                out.push_str(&found["lead"]);
+            (None, Some((lead, marker))) => {
+                out.push_str(lead.as_str());
                 out.push('\\');
                 out.push_str(marker.as_str());
             }
@@ -631,7 +661,7 @@ fn images(blocks: &[Block]) -> Vec<usize> {
                 .chain(images(boxes))
                 .collect::<Vec<_>>(),
             Block::Table(rows) => (rows.iter().flatten())
-                .flat_map(|cell| images(cell))
+                .flat_map(|cell| images(&cell.blocks))
                 .collect(),
         })
         .collect()
@@ -675,6 +705,10 @@ enum Tag {
     Table,
     Row,
     Cell,
+    /// How many columns of its table a cell spans.
+    Span,
+    /// That a cell goes on with a merged one, unless it says it starts it.
+    Merged(Merged),
     Text,
     /// An element written as one character.
     Character(&'static str),
@@ -723,6 +757,9 @@ impl Tag {
             (Space::Word, "tbl") => Tag::Table,
             (Space::Word, "tr") => Tag::Row,
             (Space::Word, "tc") => Tag::Cell,
+            (Space::Word, "gridSpan") => Tag::Span,
+            (Space::Word, "hMerge") => Tag::Merged(Merged::Left),
+            (Space::Word, "vMerge") => Tag::Merged(Merged::Above),
             (Space::Word, "t") => Tag::Text,
             (Space::Word, "tab" | "ptab") => Tag::Character("\t"),
             (Space::Word, "br" | "cr") => Tag::Character("\n"),
@@ -731,7 +768,8 @@ impl Tag {
             (Space::Word, "fldChar") => Tag::FieldCharacter,
             (
                 Space::Word,
-                "moveFrom" | "delText" | "instrText" | "delInstrText" | "pPr" | "rPr",
+                "moveFrom" | "delText" | "instrText" | "delInstrText" | "pPr" | "rPr"
+                | "tcPrChange",
             ) => Tag::Dropped,
             (Space::Word, "del") => Tag::Deleted,
             (Space::Word, "sym") => Tag::Symbol,
@@ -855,7 +893,8 @@ enum Frame {
     Paragraph(Vec<Piece>, Vec<Block>),
     Table(Vec<Row>),
     Row(Row),
-    Cell(Vec<Block>),
+    /// A cell and the columns it spans past its first.
+    Cell(Cell, u32),
     Text,
     /// `mc:AlternateContent`: the first `Choice` read here in every namespace it requires, or the
     /// `Fallback`, every other branch dropped (Part 3, §7.6).
@@ -978,7 +1017,7 @@ impl Machine<'_> {
                 Frame::Paragraph(..)
                 | Frame::Table(_)
                 | Frame::Row(_)
-                | Frame::Cell(_)
+                | Frame::Cell(..)
                 | Frame::Text
                 | Frame::Control
                 | Frame::Passed,
@@ -1001,7 +1040,31 @@ impl Machine<'_> {
             (_, Tag::Paragraph) => Frame::Paragraph(Vec::new(), Vec::new()),
             (_, Tag::Table) => Frame::Table(Vec::new()),
             (_, Tag::Row) => Frame::Row(Vec::new()),
-            (_, Tag::Cell) => Frame::Cell(Vec::new()),
+            (_, Tag::Cell) => {
+                let (merged, blocks) = (Merged::Alone, Vec::new());
+                Frame::Cell(Cell { merged, blocks }, 0)
+            }
+            (_, Tag::Span) => {
+                let span = attribute(element, resolver, Space::Word, "val")?;
+                // One that is no number spans its own column alone, as one unsaid does.
+                let past = (span.and_then(|span| span.parse::<u32>().ok()))
+                    .map_or(0, |span| span.saturating_sub(1));
+                if let Some(Frame::Cell(_, spanned)) = parent(&mut self.frames) {
+                    *spanned = past;
+                }
+                Frame::Passed
+            }
+            (_, Tag::Merged(merged)) => {
+                let phase = attribute(element, resolver, Space::Word, "val")?;
+                let merged = match phase.as_deref() {
+                    Some("restart") => Merged::Alone,
+                    Some(_) | None => merged,
+                };
+                if let Some(Frame::Cell(cell, _)) = parent(&mut self.frames) {
+                    cell.merged = merged;
+                }
+                Frame::Passed
+            }
             (_, Tag::Text) => Frame::Text,
             (_, Tag::Character(character)) => {
                 self.emit(Piece::Text(character.to_owned()))?;
@@ -1129,7 +1192,7 @@ impl Machine<'_> {
                 Some(
                     Frame::Paragraph(..)
                     | Frame::Row(_)
-                    | Frame::Cell(_)
+                    | Frame::Cell(..)
                     | Frame::Text
                     | Frame::Alternate(_)
                     | Frame::Dropped
@@ -1139,16 +1202,22 @@ impl Machine<'_> {
                 )
                 | None => Err(Unreadable::Shape),
             },
-            Some(Frame::Cell(blocks)) => match parent(&mut self.frames) {
+            Some(Frame::Cell(cell, spanned)) => match parent(&mut self.frames) {
                 Some(Frame::Row(cells)) => {
-                    self.budget.take(size_of::<Vec<Block>>())?;
-                    cells.push(blocks);
-                    Ok(())
+                    let past = (0..spanned).map(|_| Cell {
+                        merged: Merged::Left,
+                        blocks: Vec::new(),
+                    });
+                    iter::once(cell).chain(past).try_for_each(|cell| {
+                        self.budget.take(size_of::<Cell>())?;
+                        cells.push(cell);
+                        Ok(())
+                    })
                 }
                 Some(
                     Frame::Paragraph(..)
                     | Frame::Table(_)
-                    | Frame::Cell(_)
+                    | Frame::Cell(..)
                     | Frame::Text
                     | Frame::Alternate(_)
                     | Frame::Dropped
@@ -1194,7 +1263,7 @@ impl Machine<'_> {
                 Frame::Paragraph(..)
                 | Frame::Table(_)
                 | Frame::Row(_)
-                | Frame::Cell(_)
+                | Frame::Cell(..)
                 | Frame::Alternate(_)
                 | Frame::Dropped
                 | Frame::Math(_)
@@ -1217,7 +1286,7 @@ impl Machine<'_> {
                 Frame::Paragraph(pieces, _) => Some(pieces),
                 Frame::Table(_)
                 | Frame::Row(_)
-                | Frame::Cell(_)
+                | Frame::Cell(..)
                 | Frame::Text
                 | Frame::Alternate(_)
                 | Frame::Dropped
@@ -1251,7 +1320,7 @@ impl Machine<'_> {
                 | Frame::Paragraph(..)
                 | Frame::Table(_)
                 | Frame::Row(_)
-                | Frame::Cell(_)
+                | Frame::Cell(..)
                 | Frame::Text
                 | Frame::Alternate(_)
                 | Frame::Dropped
@@ -1298,7 +1367,7 @@ impl Machine<'_> {
     /// That what stands here is a paragraph's: one is open, and no cell within it.
     fn hosted(&self) -> Option<()> {
         (self.frames.iter().rev())
-            .find(|frame| matches!(frame, Frame::Paragraph(..) | Frame::Cell(_)))
+            .find(|frame| matches!(frame, Frame::Paragraph(..) | Frame::Cell(..)))
             .filter(|frame| matches!(frame, Frame::Paragraph(..)))
             .map(|_| ())
     }
@@ -1307,7 +1376,7 @@ impl Machine<'_> {
     fn deliver(&mut self, block: Block) -> Result<(), Unreadable> {
         self.budget.take(size_of::<Block>())?;
         let host = (self.frames.iter_mut().rev()).find_map(|frame| match frame {
-            Frame::Cell(blocks) | Frame::Paragraph(_, blocks) => Some(blocks),
+            Frame::Cell(Cell { blocks, .. }, _) | Frame::Paragraph(_, blocks) => Some(blocks),
             Frame::Table(_)
             | Frame::Row(_)
             | Frame::Text
