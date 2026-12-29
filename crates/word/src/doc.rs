@@ -38,8 +38,6 @@ pub enum Unreadable {
     Text,
     #[error("a field ends that never began")]
     Field,
-    #[error("a field begins within {} open instructions", u32::MAX)]
-    Crowded,
     #[error("a field's instruction never ends")]
     Unended,
 }
@@ -136,27 +134,23 @@ fn characters(
             .and_then(|rest| rest.get(..bytes))
             .filter(|_| read <= word.len())
             .ok_or(Unreadable::Pieces)?;
-        units.extend(decode(piece).ok_or(Unreadable::Text)?);
+        units.extend(decode(piece));
     }
     Ok(units)
 }
 
-type Decode = fn(&[u8]) -> Option<Vec<u16>>;
+type Decode = fn(&[u8]) -> Vec<u16>;
 
-fn utf16(piece: &[u8]) -> Option<Vec<u16>> {
-    Some(
-        piece
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect(),
-    )
+fn utf16(piece: &[u8]) -> Vec<u16> {
+    (piece.as_chunks().0.iter())
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect()
 }
 
-fn cp1252(piece: &[u8]) -> Option<Vec<u16>> {
-    let text = WINDOWS_1252.decode_without_bom_handling_and_without_replacement(piece)?;
-    Some(text.encode_utf16().collect())
+/// Total: the encoding maps every byte.
+fn cp1252(piece: &[u8]) -> Vec<u16> {
+    let (text, _) = WINDOWS_1252.decode_without_bom_handling(piece);
+    text.encode_utf16().collect()
 }
 
 /// A character as the transcript reads it (§2.8.25).
@@ -198,7 +192,7 @@ fn transcribe(text: &str) -> Result<String, Unreadable> {
     let mut written = String::new();
     for character in text.chars() {
         match (Mark::of(character), fields.standing()) {
-            (Mark::FieldBegin, _) => fields.begin().or(Err(Unreadable::Crowded))?,
+            (Mark::FieldBegin, _) => fields.begin(),
             (Mark::FieldSeparator, _) => fields.separate().or(Err(Unreadable::Field))?,
             (Mark::FieldEnd, _) => fields.end().or(Err(Unreadable::Field))?,
             (_, Standing::Instructing) => {}

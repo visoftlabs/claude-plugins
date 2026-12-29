@@ -78,8 +78,6 @@ pub enum Unreadable {
     Shape,
     #[error("a field's instruction never ends")]
     Unended,
-    #[error("a field begins within {} open instructions", u32::MAX)]
-    Crowded,
     #[error("a part ends within an open element")]
     Truncated,
     #[error("its elements nest deeper than {DEPTH}")]
@@ -1073,7 +1071,7 @@ impl Machine<'_> {
             (_, Tag::FieldCharacter) => {
                 let phase = attribute(element, resolver, Space::Word, "fldCharType")?;
                 match phase.as_deref() {
-                    Some("begin") => self.fields.begin().or(Err(Unreadable::Crowded))?,
+                    Some("begin") => self.fields.begin(),
                     Some("separate") => self.fields.separate().or(Err(Unreadable::Shape))?,
                     Some("end") => self.fields.end().or(Err(Unreadable::Shape))?,
                     Some(_) | None => return Err(Unreadable::Shape),
