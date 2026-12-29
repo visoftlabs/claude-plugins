@@ -26,7 +26,8 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --file Containerfile --target check --tag check .
-      - run: docker run --rm check
+      # Loopback alone: a test reaches nothing it did not start.
+      - run: docker run --rm --network none check
 
   # The plugin's zip built twice at once, on machines that share no cache.
   build:

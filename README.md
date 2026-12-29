@@ -101,7 +101,7 @@ itself, recreating it when the size differs (measured: `--cpus 12 --memory 32g` 
 the binaries in 5 minutes). Every build writes under `target/`, which the Rust template ignores:
 
 ```bash
-docker build --file Containerfile --target check --tag check . && docker run --rm check
+docker build --file Containerfile --target check --tag check . && docker run --rm --network none check
 # The zip, twice, no cache shared: the same bytes.
 rm -rf target/plugin target/again
 docker build --file Containerfile --target release --output type=local,dest=target/plugin .
