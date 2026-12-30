@@ -31,7 +31,8 @@ A stdio MCP server with one tool, `read_word`, taking a file's absolute path:
   as Markdown; tables as GFM tables (one nested in a cell as its cells' text), each column a merged
   cell goes on in marked `[←]` and each row `[↑]`, a text box after the paragraph it is anchored in, tracked deletions and field instructions left out. An equation is one
   line of text (`((1)/(2))`, `x_(i)^(2)`, `√(y)`, a cube root `√(3&y)`); a matrix, system, accent, bar, brace, box,
-  phantom, strike or script before its base is the word `(equation)`. An inserted symbol of the Symbol or Wingdings
+  phantom, strike or script before its base is the word `(equation)`. Raised and lowered text is written as an
+  equation's scripts are (10⁶ as `10^(6)`, H₂O as `H_(2)O`). An inserted symbol of the Symbol or Wingdings
   font, a ticked box say, is Unicode's; one of Webdings, Wingdings 2 or 3, Zapf Dingbats, Monotype Sorts, MT Extra or
   Marlett, or typed as text from any font's private use, is `�`. Each raster image (PNG, JPEG, GIF, WebP) follows the text, labelled
   `[image n]` where it sits; any other image is `[image]`. The document's own `\`, `[` and `|`, each line's leading marker of a
@@ -40,7 +41,9 @@ A stdio MCP server with one tool, `read_word`, taking a file's absolute path:
 - **`.doc`** (Word 97–2003, MS-DOC): each subdocument's text: body, footnotes, headers and footers,
   comments, endnotes and text boxes, cells apart by tabs, field instructions left out.
 
-A file it can't read is the tool's error, which Claude reads and explains.
+A document of no text says so. A file it can't read is the tool's error, which Claude reads and explains. It opens a
+regular file on this machine alone: a relative path, a Windows share's (`\\server\share`), a pipe or a device is refused
+unopened.
 
 ### Bounds
 
@@ -59,8 +62,8 @@ A file it can't read is the tool's error, which Claude reads and explains.
   them, which Word keeps apart from the text, are left out, and so is whether a legacy form's box
   (`FORMCHECKBOX`) is ticked or which entry its list (`FORMDROPDOWN`) shows, a chart's, SmartArt's or embedded
   file's (`altChunk`) text, and alternate content (ISO 29500-3, §7.6) that requires what is not
-  read here and has no fallback; hidden text is read as any other, a raised or
-  lowered character as one on the line (10⁶ as 106, m² as m2), a deleted matrix or accent as `(equation)`, and a `.doc`'s inserted symbol as `(`.
+  read here and has no fallback; hidden text is read as any other, a character
+  raised or lowered by its style alone, or in a `.doc`, as one on the line, a deleted matrix or accent as `(equation)`, and a `.doc`'s inserted symbol as `(`.
 - A `.docx` with a part cut off within an element or before its first, an unbound prefix, or two relationships of
   one id is refused.
 - A `.docx` part's name matches its zip item's whatever its ASCII letters' case and however its

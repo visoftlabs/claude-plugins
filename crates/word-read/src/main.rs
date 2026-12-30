@@ -2,19 +2,18 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rmcp::{
-    ServiceExt,
+    ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock},
-    schemars, tool, tool_router,
+    schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::Deserialize;
 use std::{
     ffi::OsStr,
-    fs::File,
+    fs::{self, File},
     io::{self, Read as _},
-    panic,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     thread,
 };
 use word::{doc, docx};
@@ -53,6 +52,12 @@ struct Read {
 enum Unread {
     #[error("names no .docx or .doc file")]
     Unnamed,
+    #[error("is no absolute path on this machine")]
+    Elsewhere,
+    #[error("is no regular file")]
+    Irregular,
+    #[error("does not read: its reader failed")]
+    Failed,
     #[error("does not open: {0}")]
     Io(#[from] io::Error),
     #[error("has no thread to read it on: {0}")]
@@ -85,11 +90,45 @@ impl Format {
     }
 }
 
+/// `path` where it is absolute and names a regular file on this machine: a pipe would keep the reader
+/// waiting, and a Windows share's path (`\\server\share`) send this account's sign-in to the server it names.
+fn local(path: &Path) -> Result<&Path, Unread> {
+    let path = (Some(path).filter(|path| path.is_absolute())).ok_or(Unread::Elsewhere)?;
+    match path.components().next() {
+        Some(Component::RootDir) => {}
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+            Prefix::UNC(..)
+            | Prefix::VerbatimUNC(..)
+            | Prefix::DeviceNS(_)
+            | Prefix::Verbatim(_) => {
+                return Err(Unread::Elsewhere);
+            }
+        },
+        Some(Component::CurDir | Component::ParentDir | Component::Normal(_)) | None => {
+            return Err(Unread::Elsewhere);
+        }
+    }
+    let seen = fs::metadata(path)?;
+    seen.is_file().then_some(path).ok_or(Unread::Irregular)
+}
+
+/// A document's text, or that it holds none, as a client takes no empty block.
+fn said(parts: Vec<String>) -> ContentBlock {
+    let text = parts.join("\n\n");
+    ContentBlock::text(match text.as_str() {
+        "" => "The document holds no text.".to_owned(),
+        _ => text,
+    })
+}
+
 /// A package's parts as Markdown, each image labelled where it sits and following in order, or a Word 97 file's subdocuments.
 fn contents(path: &Path) -> Result<Vec<ContentBlock>, Unread> {
     let format = Format::of(path)?;
     let mut bytes = Vec::new();
-    File::open(path)?.take(FILE + 1).read_to_end(&mut bytes)?;
+    File::open(local(path)?)?
+        .take(FILE + 1)
+        .read_to_end(&mut bytes)?;
     let bytes = Some(bytes)
         .filter(|bytes| bytes.len() as u64 <= FILE)
         .ok_or(Unread::Large)?;
@@ -100,32 +139,32 @@ fn contents(path: &Path) -> Result<Vec<ContentBlock>, Unread> {
             let labels: Vec<String> = (1..=rasters.len())
                 .map(|n| format!("[image {n}]"))
                 .collect();
-            let text =
-                ContentBlock::text(document.markdown(labels.clone(), MARKDOWN)?.join("\n\n"));
+            let text = said(document.markdown(labels.clone(), MARKDOWN)?);
             let images = (labels.into_iter().zip(rasters)).flat_map(|(label, (format, bytes))| {
                 let image = ContentBlock::image(STANDARD.encode(bytes), format.to_mime_type());
                 [ContentBlock::text(label), image]
             });
             Ok([text].into_iter().chain(images).collect())
         }
-        Format::Doc => Ok(vec![ContentBlock::text(doc::read(&bytes)?.join("\n\n"))]),
+        Format::Doc => Ok(vec![said(doc::read(&bytes)?)]),
     }
 }
 
 struct Reader;
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl Reader {
     #[tool(
         name = "read_word",
-        description = "Read a Word document (.docx or .doc) at an absolute path: its text as Markdown, then each image it embeds. In a .docx, [image] marks an image it cannot show; in its tables, [←] and [↑] mark a cell merged with the one to its left or above."
+        description = "Read a Word document (.docx or .doc) at an absolute path: a .docx as Markdown, then each image it embeds; a .doc as plain text alone, its images left out and its tracked deletions still in it. In a .docx, [image] marks an image it cannot show; in its tables, [←] and [↑] mark a cell merged with the one to its left or above, and ^( ) and _( ) hold raised and lowered text.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     fn read(&self, Parameters(Read { path }): Parameters<Read>) -> CallToolResult {
         let read = thread::scope(|scope| {
             let reader = thread::Builder::new().stack_size(STACK);
             let reader = reader.spawn_scoped(scope, || contents(&path));
-            (reader.map_err(Unread::Thread)?.join())
-                .unwrap_or_else(|panic| panic::resume_unwind(panic))
+            // A read's panic, told on stderr, is that read's answer: the server goes on.
+            (reader.map_err(Unread::Thread)?.join()).unwrap_or(Err(Unread::Failed))
         });
         match read {
             Ok(content) => CallToolResult::success(content),
@@ -136,6 +175,9 @@ impl Reader {
         }
     }
 }
+
+#[tool_handler(name = "word-read")]
+impl ServerHandler for Reader {}
 
 /// Why the server stopped short of its client's end.
 #[derive(Debug, thiserror::Error)]

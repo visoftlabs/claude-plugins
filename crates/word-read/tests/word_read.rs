@@ -92,7 +92,15 @@ fn read(program: &Path, paths: &[PathBuf]) -> Vec<Value> {
         );
         let initialized = answer();
         assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(initialized["result"]["serverInfo"]["name"], "word-read");
         send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        // A client that asks before a tool writes need not ask before this one.
+        send(json!({ "jsonrpc": "2.0", "id": "tools", "method": "tools/list" }));
+        let listed = answer();
+        assert_eq!(
+            listed["result"]["tools"][0]["annotations"]["readOnlyHint"],
+            true
+        );
         let results = (paths.iter().enumerate()).map(|(id, path)| {
             send(
                 json!({ "jsonrpc": "2.0", "id": id + 1, "method": "tools/call",
@@ -110,6 +118,28 @@ fn read(program: &Path, paths: &[PathBuf]) -> Vec<Value> {
 #[test]
 fn word_files_read_as_their_source_says() {
     reads_as_source_says(Path::new(env!("CARGO_BIN_EXE_word-read")));
+}
+
+/// A pipe nobody writes to, which would keep its reader waiting: refused at once, and the next file read.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_refused_unopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe.docx");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let program = Path::new(env!("CARGO_BIN_EXE_word-read"));
+    let document = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/document.docx");
+    let [refused, next] = read(program, &[pipe, document]).try_into().unwrap();
+    assert_eq!(
+        [&refused["isError"], &next["isError"]],
+        [&json!(true), &json!(false)]
+    );
 }
 
 /// The released plugin as Claude installs it: the `release` target's zip (README, Validation),
@@ -139,8 +169,13 @@ fn reads_as_source_says(program: &Path) {
         std::fs::copy(files.join(from), &path).unwrap();
         path
     };
+    let folder_named = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
     // A package whose root relationship names its main document `target`, then `items`.
-    let package = |name: &str, target: &str, items: &mut [(&str, &mut dyn Read)]| {
+    let package = |name: &str, target: &str, items: &[(&str, &[u8])]| {
         let path = dir.path().join(name);
         let mut package = zip::ZipWriter::new(File::create(&path).unwrap());
         let deflated = zip::write::SimpleFileOptions::default();
@@ -148,10 +183,19 @@ fn reads_as_source_says(program: &Path) {
         write!(package, "{}", relationships(&[("officeDocument", target)])).unwrap();
         for (item, content) in items {
             package.start_file(*item, deflated).unwrap();
-            io::copy(content, &mut package).unwrap();
+            package.write_all(content).unwrap();
         }
         package.finish().unwrap();
         path
+    };
+    // One of a main document alone, and one of a main document, its relationships and `items`.
+    let sole = |name: &str, main: &str| package(name, MAIN, &[(MAIN, main.as_bytes())]);
+    let linking = |name: &str, main: &str, links: &str, items: &[(&str, &[u8])]| {
+        let own = [
+            (MAIN, main.as_bytes()),
+            ("word/_rels/document.xml.rels", links.as_bytes()),
+        ];
+        package(name, MAIN, &[own.as_slice(), items].concat())
     };
     // README's bound on a file, 64 MiB: a package of that size, stored, an item it never reads
     // padding it, is read; a byte more is refused unread.
@@ -289,37 +333,89 @@ fn reads_as_source_says(program: &Path) {
         r#"<w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textpath string="DRAFT"/></v:shape></w:pict>"#,
     ));
     // Equations (Part 1, §22.1): a half, a power with an index, a root, a sum, a binomial in its
-    // delimiters, an interval, a limit, and a matrix, which no line writes.
-    let equations: String = [
-        "<m:f><m:num>1</m:num><m:den>2</m:den></m:f>",
-        "<m:sSubSup><m:e>x</m:e><m:sub>i</m:sub><m:sup>2</m:sup></m:sSubSup>",
+    // delimiters, an interval, a limit, and a matrix, which no line writes; each beside its text.
+    let equations = [
+        ("<m:f><m:num>1</m:num><m:den>2</m:den></m:f>", " ((1)/(2))"),
+        (
+            "<m:sSubSup><m:e>x</m:e><m:sub>i</m:sub><m:sup>2</m:sup></m:sSubSup>",
+            "x_(i)^(2)",
+        ),
         // A half after a number, and a fraction's square.
-        "<m:e>2</m:e><m:f><m:num>1</m:num><m:den>2</m:den></m:f>",
-        "<m:sSup><m:e><m:f><m:num>2</m:num><m:den>3</m:den></m:f></m:e><m:sup>2</m:sup></m:sSup>",
-        "<m:rad><m:deg/><m:e>y</m:e></m:rad>",
-        "<m:rad><m:deg>3</m:deg><m:e>y</m:e></m:rad>",
+        (
+            "<m:e>2</m:e><m:f><m:num>1</m:num><m:den>2</m:den></m:f>",
+            "2 ((1)/(2))",
+        ),
+        (
+            "<m:sSup><m:e><m:f><m:num>2</m:num><m:den>3</m:den></m:f></m:e><m:sup>2</m:sup></m:sSup>",
+            " ((2)/(3))^(2)",
+        ),
+        ("<m:rad><m:deg/><m:e>y</m:e></m:rad>", "√(y)"),
+        ("<m:rad><m:deg>3</m:deg><m:e>y</m:e></m:rad>", "√(3&y)"),
         // One not filled in, closed all the same, and a fraction deleted with its signs.
-        "<m:rad><m:deg>3</m:deg><m:e/></m:rad><m:e>+1</m:e>",
-        "<m:e>7</m:e><m:f><m:fPr><m:ctrlPr><w:del/></m:ctrlPr></m:fPr><m:num/><m:den/></m:f>",
+        (
+            "<m:rad><m:deg>3</m:deg><m:e/></m:rad><m:e>+1</m:e>",
+            "√(3&)+1",
+        ),
+        (
+            "<m:e>7</m:e><m:f><m:fPr><m:ctrlPr><w:del/></m:ctrlPr></m:fPr><m:num/><m:den/></m:f>",
+            "7",
+        ),
         // Two of one paragraph.
-        "<m:oMathPara><m:oMath><m:e>x=1</m:e></m:oMath><m:oMath><m:e>2y=3</m:e></m:oMath></m:oMathPara>",
-        r#"<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub>i</m:sub><m:sup/><m:e>a</m:e></m:nary>"#,
-        r#"<m:d><m:e><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>n</m:num><m:den>k</m:den></m:f></m:e></m:d>"#,
-        r#"<m:d><m:dPr><m:begChr m:val="["/><m:sepChr m:val=";"/></m:dPr><m:e>0</m:e><m:e>1</m:e></m:d>"#,
-        "<m:func><m:fName><m:limLow><m:e>lim</m:e><m:lim>n</m:lim></m:limLow></m:fName><m:e>b</m:e></m:func>",
-        "<m:m><m:mr><m:e>z</m:e></m:mr></m:m>",
-        "<m:sPre><m:sub>6</m:sub><m:sup>14</m:sup><m:e>C</m:e></m:sPre>",
-    ]
-    .iter()
-    .map(|equation| {
-        let runs = Regex::new(r">([^<>]+)<").unwrap();
+        (
+            "<m:oMathPara><m:oMath><m:e>x=1</m:e></m:oMath><m:oMath><m:e>2y=3</m:e></m:oMath></m:oMathPara>",
+            "x=1\n2y=3",
+        ),
+        (
+            r#"<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub>i</m:sub><m:sup/><m:e>a</m:e></m:nary>"#,
+            "∑_(i)a",
+        ),
+        (
+            r#"<m:d><m:e><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>n</m:num><m:den>k</m:den></m:f></m:e></m:d>"#,
+            "( ((n) over (k)))",
+        ),
+        (
+            r#"<m:d><m:dPr><m:begChr m:val="["/><m:sepChr m:val=";"/></m:dPr><m:e>0</m:e><m:e>1</m:e></m:d>"#,
+            r"\[0;1)",
+        ),
+        (
+            "<m:func><m:fName><m:limLow><m:e>lim</m:e><m:lim>n</m:lim></m:limLow></m:fName><m:e>b</m:e></m:func>",
+            "lim_(n)(b)",
+        ),
+        ("<m:m><m:mr><m:e>z</m:e></m:mr></m:m>", "(equation)"),
+        (
+            "<m:sPre><m:sub>6</m:sub><m:sup>14</m:sup><m:e>C</m:e></m:sPre>",
+            "(equation)",
+        ),
+    ];
+    let runs = Regex::new(r">([^<>]+)<").unwrap();
+    let written = equations.map(|(equation, _)| {
         let equation = runs.replace_all(equation, "><m:r><m:t>$1</m:t></m:r><");
         format!(
             r#"<w:p><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">{equation}</m:oMath></w:p>"#
         )
-    })
-    .collect();
-    let equations = body(&equations);
+    });
+    // Raised and lowered characters (Part 1, §17.3.2.42), one a tracked change says was raised, and one put back.
+    let run = |properties: &str, text: &str| {
+        format!("<w:r><w:rPr><w:b/>{properties}</w:rPr><w:t>{text}</w:t></w:r>")
+    };
+    let raised = r#"<w:vertAlign w:val="superscript"/>"#;
+    let scripts = body(&format!(
+        "<w:p>{}{}{}{}{}</w:p><w:p>{}{}{}{}{}</w:p>",
+        run("", "80 m"),
+        run(raised, "2"),
+        run("", ", 10"),
+        // One exponent, which Word parts wherever it was edited.
+        run(raised, "1"),
+        run(raised, "2"),
+        run("", "H"),
+        run(r#"<w:vertAlign w:val="subscript"/>"#, "2"),
+        run(raised, "+"),
+        run(r#"<w:vertAlign w:val="baseline"/>"#, "O"),
+        run(
+            &format!("<w:rPrChange><w:rPr>{raised}</w:rPr></w:rPrChange>"),
+            " 5"
+        ),
+    ));
     // Part 3, §7.6: ink is not read here, so its fallback is; a shape is, so its choice is.
     let alternate = |namespace: &str, choice: &str, fallback: &str| {
         format!(
@@ -337,41 +433,25 @@ fn reads_as_source_says(program: &Path) {
     ));
     // Parts that hide their text: a prefix bound to nothing, no element at all, two targets of one id, and a
     // choice that names nothing it requires (Part 3, §7.6).
-    let hidden = |name: &str, main: String, links: String| {
-        package(
-            name,
-            MAIN,
-            &mut [
-                (MAIN, &mut main.as_bytes()),
-                ("word/_rels/document.xml.rels", &mut links.as_bytes()),
-                ("word/header1.xml", &mut header.as_bytes()),
-                ("word/header2.xml", &mut header.as_bytes()),
-            ],
-        )
-    };
     let whole = paragraph("<w:t>Hidden</w:t>");
     let unbound = whole.replace("xmlns:w=", "xmlns:u=");
     let shared = relationships(&[("header", "header1.xml"), ("header", "header2.xml")]);
     let shared = shared.replace("rId2", "rId1");
     let free = alternate("wordprocessingInk", "<w:t>A</w:t>", "<w:t>B</w:t>");
     let free = paragraph(&free.replace(r#" Requires="n""#, ""));
-    let hiding = [
-        hidden("unbound.docx", unbound, relationships(&[])),
-        hidden("nothing.docx", String::new(), relationships(&[])),
-        hidden("unlinked.docx", whole.clone(), String::new()),
-        hidden("shared.docx", whole, shared),
-        hidden("free.docx", free, relationships(&[])),
+    let headers: [(&str, &[u8]); 2] = [
+        ("word/header1.xml", header.as_bytes()),
+        ("word/header2.xml", header.as_bytes()),
     ];
-    let [unbound, nothing, unlinked, shared, free] = hiding;
     // Two items of one name, which no writer here makes: the second renamed in the package's bytes.
     let doubled = || {
         let twin = "word/document.xmk";
         let path = package(
             "doubled.docx",
             MAIN,
-            &mut [
-                (MAIN, &mut paragraph("<w:t>First</w:t>").as_bytes()),
-                (twin, &mut paragraph("<w:t>Second</w:t>").as_bytes()),
+            &[
+                (MAIN, paragraph("<w:t>First</w:t>").as_bytes()),
+                (twin, paragraph("<w:t>Second</w:t>").as_bytes()),
             ],
         );
         let bytes = std::fs::read(&path).unwrap();
@@ -406,210 +486,10 @@ fn reads_as_source_says(program: &Path) {
     let padded = |spaces: usize| empty.clone() + &" ".repeat(spaces);
     let (bounded, inflated) = (padded(padding), padded(padding + 1));
     let field = r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/>"#;
-    let fields = paragraph(&(field.repeat(FIELDS) + &"<w:tab/>".repeat(TABS)));
-    let [
-        docx,
-        upper,
-        doc,
-        unnamed,
-        misnamed,
-        escaped,
-        full,
-        oversized,
-        bounded,
-        inflated,
-        deepest,
-        deep,
-        fields,
-        linked,
-        percent,
-        cased,
-        equivalent,
-        hosted,
-        nested,
-        tables,
-        spans,
-        vector,
-        markdown,
-        backslash,
-        unreserved,
-        based,
-        captioned,
-        cut,
-        uncut,
-        symbols,
-        equations,
-        alternates,
-        doubled,
-        marked,
-        unbound,
-        nothing,
-        unlinked,
-        shared,
-        free,
-    ] = read(
-        program,
-        &[
-            files.join("document.docx"),
-            copy("document.docx", "Umowa najmu.DOCX"),
-            files.join("document.doc"),
-            copy("document.doc", "document.pdf"),
-            copy("document.doc", "document.docx"),
-            // ECMA-376 Part 2, §6.2.2.2 [M1.7]: no segment escapes `/`, though decoded it names one.
-            package(
-                "escaped.docx",
-                "word%2Fdocument.xml",
-                &mut [(MAIN, &mut escaped.as_bytes())],
-            ),
-            sized("largest.docx", 64 << 20),
-            sized("large.docx", (64 << 20) + 1),
-            package("bounded.docx", MAIN, &mut [(MAIN, &mut bounded.as_bytes())]),
-            package(
-                "inflated.docx",
-                MAIN,
-                &mut [(MAIN, &mut inflated.as_bytes())],
-            ),
-            package("deepest.docx", MAIN, &mut [(MAIN, &mut deepest.as_bytes())]),
-            package("deep.docx", MAIN, &mut [(MAIN, &mut deep.as_bytes())]),
-            package("fields.docx", MAIN, &mut [(MAIN, &mut fields.as_bytes())]),
-            // A main document whose name an escaped `ż` spells.
-            package(
-                "linked.docx",
-                "word/dokument%C5%BC.xml",
-                &mut [
-                    ("word/dokumentż.xml", &mut linked.as_bytes()),
-                    (
-                        "word/_rels/dokumentż.xml.rels",
-                        &mut linked_links.as_bytes(),
-                    ),
-                    ("word/headerż.xml", &mut header.as_bytes()),
-                    ("word/media/a.png", &mut picture.as_slice()),
-                ],
-            ),
-            package(
-                "percent.docx",
-                "word%2531/document.xml",
-                &mut [
-                    ("word%2531/document.xml", &mut percent.as_bytes()),
-                    (
-                        "word%2531/_rels/document.xml.rels",
-                        &mut percent_links.as_bytes(),
-                    ),
-                    ("word%2531/media/%C5%BC.png", &mut picture.as_slice()),
-                    // §7.2.5.5: `%31` escapes an unreserved `1`, so this item names no part.
-                    ("word%31/document.xml", &mut escaped.as_bytes()),
-                ],
-            ),
-            package(
-                "cased.docx",
-                "WORD/Document.XML",
-                &mut [
-                    (MAIN, &mut cased.as_bytes()),
-                    ("word/_rels/document.xml.rels", &mut cased_links.as_bytes()),
-                    ("word/header1.xml", &mut header.as_bytes()),
-                    ("word/media/a.png", &mut picture.as_slice()),
-                ],
-            ),
-            // §6.2.2.3: no two parts' names are equivalent.
-            package(
-                "equivalent.docx",
-                MAIN,
-                &mut [
-                    (MAIN, &mut escaped.as_bytes()),
-                    ("Word/Document.xml", &mut escaped.as_bytes()),
-                ],
-            ),
-            package(
-                "hosted.docx",
-                MAIN,
-                &mut [
-                    (MAIN, &mut hosted.as_bytes()),
-                    ("word/_rels/document.xml.rels", &mut hosted_links.as_bytes()),
-                    ("word/header1.xml", &mut header.as_bytes()),
-                ],
-            ),
-            package("nested.docx", MAIN, &mut [(MAIN, &mut nested.as_bytes())]),
-            package("tables.docx", MAIN, &mut [(MAIN, &mut tables.as_bytes())]),
-            package("spans.docx", MAIN, &mut [(MAIN, &mut spans.as_bytes())]),
-            package(
-                "vector.docx",
-                MAIN,
-                &mut [
-                    (MAIN, &mut vector.as_bytes()),
-                    ("word/_rels/document.xml.rels", &mut vector_links.as_bytes()),
-                    ("word/media/a.emf", &mut b"\x01\0\0\0 EMF".as_slice()),
-                ],
-            ),
-            package(
-                "markdown.docx",
-                MAIN,
-                &mut [(MAIN, &mut markdown.as_bytes())],
-            ),
-            // §6.2.2.2 [M1.7, M1.8]: no `\`, escaped or not, and no unreserved character escaped.
-            package(
-                "backslash.docx",
-                "word\\document.xml",
-                &mut [("word\\document.xml", &mut escaped.as_bytes())],
-            ),
-            package(
-                "unreserved.docx",
-                "word/document%2Exml",
-                &mut [(MAIN, &mut escaped.as_bytes())],
-            ),
-            package(
-                "based.docx",
-                &based_item,
-                &mut [
-                    (&based_item, &mut escaped.as_bytes()),
-                    (&based_rels, &mut based_links.as_bytes()),
-                ],
-            ),
-            package(
-                "captioned.docx",
-                MAIN,
-                &mut [
-                    (MAIN, &mut captioned.as_bytes()),
-                    (
-                        "word/_rels/document.xml.rels",
-                        &mut captioned_links.as_bytes(),
-                    ),
-                    ("word/media/a.png", &mut picture.as_slice()),
-                ],
-            ),
-            package("cut.docx", MAIN, &mut [(MAIN, &mut cut.as_bytes())]),
-            package(
-                "uncut.docx",
-                MAIN,
-                &mut [
-                    (MAIN, &mut escaped.as_bytes()),
-                    ("word/_rels/document.xml.rels", &mut cut_links.as_bytes()),
-                ],
-            ),
-            package("symbols.docx", MAIN, &mut [(MAIN, &mut symbols.as_bytes())]),
-            package(
-                "equations.docx",
-                MAIN,
-                &mut [(MAIN, &mut equations.as_bytes())],
-            ),
-            package(
-                "alternates.docx",
-                MAIN,
-                &mut [(MAIN, &mut alternates.as_bytes())],
-            ),
-            doubled(),
-            marked(),
-            unbound,
-            nothing,
-            unlinked,
-            shared,
-            free,
-        ],
-    )
-    .try_into()
-    .unwrap();
+    let fields = paragraph(&(field.repeat(FIELDS) + &"<w:tab/>".repeat(TABS) + "<w:t>x</w:t>"));
     // The body, a text box after the paragraph it is anchored in, a deletion left out; then the
     // page's header, its number a field's result, the footer, the footnote, the endnote and the comment.
-    let text = [
+    let docx = [
         "Zażółć gęślą jaźń.",
         "Before  after.",
         "Boxed",
@@ -622,144 +502,250 @@ fn reads_as_source_says(program: &Path) {
         "\tA footnote.",
         "\tAn endnote.",
         "A comment.",
-    ];
-    assert_eq!(
-        docx["content"],
-        json!([
-            { "type": "text", "text": text.join("\n\n") },
-            { "type": "text", "text": "[image 1]" },
-            { "type": "image", "data": PICTURE, "mimeType": "image/png" },
-        ])
-    );
-    assert_eq!(docx["isError"], false);
-    assert_eq!(upper, docx);
+    ]
+    .join("\n\n");
     // Word 97's subdocuments: the body, cells closed by marks, a deletion kept (README, Bounds);
     // the footnotes, the section's header and footer stories (the empty ones a lone mark), the
     // comments, the endnotes and the text boxes' story.
-    let text = [
+    let doc = [
         "Zażółć gęślą jaźń.\nBefore  after.\nName\tValue\t\tRent\t1200\t\tPicture: \nNoted, commented, keptgone.\nThe end.\n",
         "\tA footnote.\n\n",
         "Nagłówek strony 1\n\nStopka strony\n\n\n\n\n\n\n",
         "A comment.\n\n",
         "\tAn endnote.\n\n",
         "Boxed\n\n\n",
-    ];
-    assert_eq!(
-        doc["content"],
-        json!([{ "type": "text", "text": text.join("\n\n") }])
-    );
-    assert_eq!(
-        fields["content"],
-        json!([{ "type": "text", "text": "\t".repeat(TABS) }])
-    );
-    // Each part and image read once, however its target spells it.
-    let pictured = |text: &str| {
-        json!([
-            { "type": "text", "text": text },
-            { "type": "text", "text": "[image 1]" },
-            { "type": "image", "data": PICTURE, "mimeType": "image/png" },
-        ])
-    };
-    assert_eq!(
-        linked["content"],
-        pictured("Body[image 1][image 1]\n\nHeader")
-    );
-    assert_eq!(percent["content"], pictured("Percent[image 1]"));
-    assert_eq!(cased["content"], pictured("Cased[image 1]\n\nHeader"));
-    let text = |text: &str| json!([{ "type": "text", "text": text }]);
-    assert_eq!(hosted["content"], text("Hosted"));
-    assert_eq!(deepest["content"], text("Deep"));
-    assert_eq!(bounded["content"], text(""));
-    assert_eq!(full["content"], text("Sized"));
-    assert_eq!(
-        nested["content"],
-        json!([{ "type": "text", "text": "shown" }])
-    );
-    assert_eq!(
-        tables["content"],
-        text("| a\\|b c\\|d e | f g |\n| --- | --- |")
-    );
-    assert_eq!(
-        spans["content"],
-        text(
-            "| Rent | [←] | Due |\n| --- | --- | --- |\n| May | 1200 | the 5th |\n| [↑] | paid | [←] |"
-        )
-    );
-    assert_eq!(vector["content"], text("Seal: [image]"));
+    ]
+    .join("\n\n");
     let markdown_text = [
         r"\[image 1] \[a](b) \\\| c",
         "\\# Heading\n1\\. item\n601-202-303\n30-001 Kraków\n12.05.1985 r.\n\\- item\n\\| --- \\|",
         "| \\[image 1] \\[↑] \\\\ |\n| --- |",
     ];
-    assert_eq!(markdown["content"], text(&markdown_text.join("\n\n")));
-    assert_eq!(
-        captioned["content"],
-        pictured("[image 1]\\(https://a.test) pay\n\n[image 1]\\: Signed\n\na\r\\# b")
-    );
-    assert_eq!(
-        symbols["content"],
-        text("🗹🞎α\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}•\u{FFFD} 12\t2026 DRAFT")
-    );
-    let equations_text = [
-        " ((1)/(2))",
-        "x_(i)^(2)",
-        "2 ((1)/(2))",
-        " ((2)/(3))^(2)",
-        "√(y)",
-        "√(3&y)",
-        "√(3&)+1",
-        "7",
-        "x=1\n2y=3",
-        "∑_(i)a",
-        "( ((n) over (k)))",
-        r"\[0;1)",
-        "lim_(n)(b)",
-        "(equation)",
-        "(equation)",
+    let text = |text: &str| Ok(json!([{ "type": "text", "text": text }]));
+    // Each part and image read once, however its target spells it.
+    let pictured = |text: &str| {
+        Ok(json!([
+            { "type": "text", "text": text },
+            { "type": "text", "text": "[image 1]" },
+            { "type": "image", "data": PICTURE, "mimeType": "image/png" },
+        ]))
+    };
+    // Each file, then its content or words of the error that refuses it.
+    let cases: [(PathBuf, Result<Value, &str>); 42] = [
+        (files.join("document.docx"), pictured(&docx)),
+        (copy("document.docx", "Umowa najmu.DOCX"), pictured(&docx)),
+        (files.join("document.doc"), text(&doc)),
+        (marked(), text(&doc.replace("Bef", "\n"))),
+        (
+            copy("document.doc", "document.pdf"),
+            Err("names no .docx or .doc file"),
+        ),
+        (
+            copy("document.doc", "document.docx"),
+            Err("its package: invalid Zip archive"),
+        ),
+        // Both name what stands on this disk, so only their own check refuses them.
+        (
+            PathBuf::from("tests/files/document.docx"),
+            Err(" is no absolute path on this machine"),
+        ),
+        (folder_named("folder.docx"), Err(" is no regular file")),
+        (sized("largest.docx", 64 << 20), text("Sized")),
+        (
+            sized("large.docx", (64 << 20) + 1),
+            Err(" is larger than 67108864 bytes"),
+        ),
+        (
+            sole("bounded.docx", &bounded),
+            text("The document holds no text."),
+        ),
+        (
+            sole("inflated.docx", &inflated),
+            Err("it unzips to more than "),
+        ),
+        (
+            package(
+                "based.docx",
+                &based_item,
+                &[
+                    (&based_item, escaped.as_bytes()),
+                    (&based_rels, based_links.as_bytes()),
+                ],
+            ),
+            Err("it unzips to more than "),
+        ),
+        (sole("deepest.docx", &deepest), text("Deep")),
+        (
+            sole("deep.docx", &deep),
+            Err("its elements nest deeper than "),
+        ),
+        (
+            sole("fields.docx", &fields),
+            text(&("\t".repeat(TABS) + "x")),
+        ),
+        (sole("nested.docx", &nested), text("shown")),
+        (
+            sole("tables.docx", &tables),
+            text("| a\\|b c\\|d e | f g |\n| --- | --- |"),
+        ),
+        (
+            sole("spans.docx", &spans),
+            text(
+                "| Rent | [←] | Due |\n| --- | --- | --- |\n| May | 1200 | the 5th |\n| [↑] | paid | [←] |",
+            ),
+        ),
+        (
+            sole("markdown.docx", &markdown),
+            text(&markdown_text.join("\n\n")),
+        ),
+        (
+            sole("symbols.docx", &symbols),
+            text("🗹🞎α\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}•\u{FFFD} 12\t2026 DRAFT"),
+        ),
+        (
+            sole("equations.docx", &body(&written.concat())),
+            text(&equations.map(|(_, read)| read).join("\n\n")),
+        ),
+        (
+            sole("scripts.docx", &scripts),
+            text("80 m^(2), 10^(12)\n\nH_(2)^(+)O 5"),
+        ),
+        (sole("alternates.docx", &alternates), text("Inked shaped")),
+        // A main document whose name an escaped `ż` spells.
+        (
+            package(
+                "linked.docx",
+                "word/dokument%C5%BC.xml",
+                &[
+                    ("word/dokumentż.xml", linked.as_bytes()),
+                    ("word/_rels/dokumentż.xml.rels", linked_links.as_bytes()),
+                    ("word/headerż.xml", header.as_bytes()),
+                    ("word/media/a.png", &picture),
+                ],
+            ),
+            pictured("Body[image 1][image 1]\n\nHeader"),
+        ),
+        (
+            package(
+                "percent.docx",
+                "word%2531/document.xml",
+                &[
+                    ("word%2531/document.xml", percent.as_bytes()),
+                    (
+                        "word%2531/_rels/document.xml.rels",
+                        percent_links.as_bytes(),
+                    ),
+                    ("word%2531/media/%C5%BC.png", &picture),
+                    // §7.2.5.5: `%31` escapes an unreserved `1`, so this item names no part.
+                    ("word%31/document.xml", escaped.as_bytes()),
+                ],
+            ),
+            pictured("Percent[image 1]"),
+        ),
+        (
+            package(
+                "cased.docx",
+                "WORD/Document.XML",
+                &[
+                    (MAIN, cased.as_bytes()),
+                    ("word/_rels/document.xml.rels", cased_links.as_bytes()),
+                    ("word/header1.xml", header.as_bytes()),
+                    ("word/media/a.png", &picture),
+                ],
+            ),
+            pictured("Cased[image 1]\n\nHeader"),
+        ),
+        (
+            linking("hosted.docx", &hosted, &hosted_links, &headers),
+            text("Hosted"),
+        ),
+        (
+            linking(
+                "vector.docx",
+                &vector,
+                &vector_links,
+                &[("word/media/a.emf", b"\x01\0\0\0 EMF")],
+            ),
+            text("Seal: [image]"),
+        ),
+        (
+            linking(
+                "captioned.docx",
+                &captioned,
+                &captioned_links,
+                &[("word/media/a.png", &picture)],
+            ),
+            pictured("[image 1]\\(https://a.test) pay\n\n[image 1]\\: Signed\n\na\r\\# b"),
+        ),
+        // ECMA-376 Part 2, §6.2.2.2 [M1.7]: no segment escapes `/`, though decoded it names one.
+        (
+            package(
+                "escaped.docx",
+                "word%2Fdocument.xml",
+                &[(MAIN, escaped.as_bytes())],
+            ),
+            Err("target names no part"),
+        ),
+        // §6.2.2.2 [M1.7, M1.8]: no `\`, escaped or not, and no unreserved character escaped.
+        (
+            package(
+                "backslash.docx",
+                "word\\document.xml",
+                &[("word\\document.xml", escaped.as_bytes())],
+            ),
+            Err("target names no part"),
+        ),
+        (
+            package(
+                "unreserved.docx",
+                "word/document%2Exml",
+                &[(MAIN, escaped.as_bytes())],
+            ),
+            Err("target names no part"),
+        ),
+        // §6.2.2.3: no two parts' names are equivalent.
+        (
+            package(
+                "equivalent.docx",
+                MAIN,
+                &[
+                    (MAIN, escaped.as_bytes()),
+                    ("Word/Document.xml", escaped.as_bytes()),
+                ],
+            ),
+            Err("two of its items "),
+        ),
+        (doubled(), Err("two of its items ")),
+        (sole("cut.docx", &cut), Err("a part ends within ")),
+        (
+            linking("uncut.docx", &escaped, &cut_links, &[]),
+            Err("a part ends within "),
+        ),
+        (
+            sole("unbound.docx", &unbound),
+            Err("an element stands where "),
+        ),
+        (sole("nothing.docx", ""), Err("a part ends within ")),
+        (
+            linking("unlinked.docx", &whole, "", &headers),
+            Err("a part ends within "),
+        ),
+        (
+            linking("shared.docx", &whole, &shared, &headers),
+            Err("two relationships of one part share an id"),
+        ),
+        (sole("free.docx", &free), Err("an element stands where ")),
     ];
-    assert_eq!(equations["content"], text(&equations_text.join("\n\n")));
-    assert_eq!(alternates["content"], text("Inked shaped"));
-    let marked = marked["content"][0]["text"].as_str().unwrap();
-    assert!(
-        marked.starts_with("Zażółć gęślą jaźń.\n\nore  after.\n"),
-        "{marked}"
-    );
-    // A file it cannot read is the tool's error, which Claude reads, not the protocol's.
-    let refused = [
-        &unnamed,
-        &misnamed,
-        &escaped,
-        &oversized,
-        &inflated,
-        &deep,
-        &equivalent,
-        &backslash,
-        &unreserved,
-        &based,
-        &cut,
-        &uncut,
-        &doubled,
-        &unbound,
-        &nothing,
-        &unlinked,
-        &shared,
-        &free,
-    ];
-    for refused in refused {
-        assert_eq!(refused["isError"], true, "{refused}");
-    }
-    let said = |refused: &Value| refused["content"][0]["text"].as_str().unwrap().to_owned();
-    let large = " is no Word document that reads: it unzips to more than ";
-    assert!(said(&inflated).contains(large));
-    assert!(said(&based).contains(large));
-    assert!(
-        said(&deep).contains(" is no Word document that reads: its elements nest deeper than ")
-    );
-    assert!(said(&oversized).contains(" is larger than 67108864 bytes"));
-    for doubled in [&equivalent, &doubled] {
-        assert!(said(doubled).contains(" is no Word document that reads: two of its items "));
-    }
-    for cut in [&cut, &uncut] {
-        assert!(said(cut).contains(" is no Word document that reads: a part ends within "));
+    let (paths, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    for ((path, result), expected) in paths.iter().zip(read(program, &paths)).zip(expected) {
+        // A file it cannot read is the tool's error, which Claude reads, not the protocol's.
+        assert_eq!(result["isError"], expected.is_err(), "{path:?}: {result}");
+        match expected {
+            Ok(content) => assert_eq!(result["content"], content, "{path:?}"),
+            Err(words) => {
+                let said = result["content"][0]["text"].as_str().unwrap();
+                assert!(said.contains(words), "{path:?}: {said}");
+            }
+        }
     }
 }

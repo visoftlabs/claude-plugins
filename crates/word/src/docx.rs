@@ -733,6 +733,9 @@ enum Tag {
     /// A part of an equation no line of text writes without changing it: an accent, a bar, a strike, a
     /// phantom, a matrix, a system, scripts before their base.
     Unlinear,
+    /// A run's own formatting, and in it whether its text is raised or lowered, by what opens it.
+    Properties,
+    Script,
     /// An equation object's own formatting, and a deletion, which there deletes the object (§22.1.2.23).
     Control,
     Deleted,
@@ -766,9 +769,11 @@ impl Tag {
             (Space::Word, "fldChar") => Tag::FieldCharacter,
             (
                 Space::Word,
-                "moveFrom" | "delText" | "instrText" | "delInstrText" | "pPr" | "rPr"
+                "moveFrom" | "delText" | "instrText" | "delInstrText" | "pPr" | "rPrChange"
                 | "tcPrChange",
             ) => Tag::Dropped,
+            (Space::Word, "rPr") => Tag::Properties,
+            (Space::Word, "vertAlign") => Tag::Script,
             (Space::Word, "del") => Tag::Deleted,
             (Space::Word, "sym") => Tag::Symbol,
             (Space::Math, "ctrlPr") => Tag::Control,
@@ -823,6 +828,8 @@ impl Tag {
 enum Math {
     /// Written between what opens it, held until something stands in it, and `)`.
     Group(Option<&'static str>),
+    /// A run's text raised or lowered, by what opens it.
+    Script(&'static str, Stage),
     /// Operands apart: a delimiter's, an integral's or sum's after its sign, a fraction's two.
     Listed(Listed),
     /// `√(` about its operand, or, where its degree opened it already, `√(3&`, its close alone.
@@ -833,6 +840,13 @@ enum Math {
     Function,
     Lower,
     Upper,
+}
+
+/// Whether text stands in a run's script yet.
+#[derive(Clone, Copy)]
+enum Stage {
+    Empty,
+    Opened,
 }
 
 struct Listed {
@@ -888,7 +902,9 @@ impl Listed {
 
 /// An open element, as the machine keeps it until its end.
 enum Frame {
-    Paragraph(Vec<Piece>, Vec<Block>),
+    /// Its pieces, its text boxes, and what opened the script that ends what was last written in it,
+    /// which a run of the same goes on in.
+    Paragraph(Vec<Piece>, Vec<Block>, Option<&'static str>),
     Table(Vec<Row>),
     Row(Row),
     /// A cell and the columns it spans past its first.
@@ -901,6 +917,8 @@ enum Frame {
     Dropped,
     /// An equation object's `m:ctrlPr`.
     Control,
+    /// A run's `w:rPr`, which holds no text.
+    Properties,
     Passed,
 }
 
@@ -1009,7 +1027,9 @@ impl Machine<'_> {
                 Math::Function => Within::Math(Some("("), None),
                 Math::Lower => Within::Math(None, Some("_(")),
                 Math::Upper => Within::Math(None, Some("^(")),
-                Math::Group(_) | Math::Degree(_) | Math::Listed(_) => Within::Math(None, None),
+                Math::Group(_) | Math::Script(..) | Math::Degree(_) | Math::Listed(_) => {
+                    Within::Math(None, None)
+                }
             },
             Some(
                 Frame::Paragraph(..)
@@ -1018,6 +1038,7 @@ impl Machine<'_> {
                 | Frame::Cell(..)
                 | Frame::Text
                 | Frame::Control
+                | Frame::Properties
                 | Frame::Passed,
             )
             | None => Within::Other,
@@ -1035,7 +1056,7 @@ impl Machine<'_> {
             (Within::Math(..) | Within::Other, Tag::Choice | Tag::Unread | Tag::Fallback) => {
                 return Err(Unreadable::Shape);
             }
-            (_, Tag::Paragraph) => Frame::Paragraph(Vec::new(), Vec::new()),
+            (_, Tag::Paragraph) => Frame::Paragraph(Vec::new(), Vec::new(), None),
             (_, Tag::Table) => Frame::Table(Vec::new()),
             (_, Tag::Row) => Frame::Row(Vec::new()),
             (_, Tag::Cell) => {
@@ -1096,7 +1117,7 @@ impl Machine<'_> {
                 self.operand()?;
                 match self.hosted() {
                     Some(()) => Frame::Passed,
-                    None => Frame::Paragraph(Vec::new(), Vec::new()),
+                    None => Frame::Paragraph(Vec::new(), Vec::new(), None),
                 }
             }
             (_, Tag::Equations) => match self.hosted() {
@@ -1136,6 +1157,23 @@ impl Machine<'_> {
                 Frame::Dropped
             }
             (_, Tag::Control) => Frame::Control,
+            (_, Tag::Properties) => Frame::Properties,
+            // A run raised or lowered is written as an equation's script is, once text stands in it.
+            (_, Tag::Script) => {
+                let script = attribute(element, resolver, Space::Word, "val")?;
+                let open = match script.as_deref() {
+                    Some("superscript") => Some("^("),
+                    Some("subscript") => Some("_("),
+                    Some(_) | None => None,
+                };
+                let run = match self.frames.as_mut_slice() {
+                    [.., run @ Frame::Passed, Frame::Properties] => Some(run),
+                    _ => None,
+                };
+                (run.into_iter().zip(open))
+                    .for_each(|(run, open)| *run = Frame::Math(Math::Script(open, Stage::Empty)));
+                Frame::Passed
+            }
             (_, Tag::Deleted) => {
                 // Its operands' runs carry their own deletion; its signs go with it.
                 let object = match self.frames.as_mut_slice() {
@@ -1168,7 +1206,8 @@ impl Machine<'_> {
     /// cells, and Markdown shows the rest as nothing.
     fn end(&mut self) -> Result<(), Unreadable> {
         match self.frames.pop() {
-            Some(Frame::Paragraph(pieces, boxes)) => match (pieces.as_slice(), boxes.as_slice()) {
+            Some(Frame::Paragraph(pieces, boxes, _)) => match (pieces.as_slice(), boxes.as_slice())
+            {
                 ([], []) => Ok(()),
                 ([_, ..], _) | ([], [_, ..]) => self.deliver(Block::Paragraph(pieces, boxes)),
             },
@@ -1196,6 +1235,7 @@ impl Machine<'_> {
                     | Frame::Dropped
                     | Frame::Math(_)
                     | Frame::Control
+                    | Frame::Properties
                     | Frame::Passed,
                 )
                 | None => Err(Unreadable::Shape),
@@ -1221,11 +1261,18 @@ impl Machine<'_> {
                     | Frame::Dropped
                     | Frame::Math(_)
                     | Frame::Control
+                    | Frame::Properties
                     | Frame::Passed,
                 )
                 | None => Err(Unreadable::Shape),
             },
             Some(Frame::Math(Math::Group(None) | Math::Radical(None))) => self.say(")"),
+            Some(Frame::Math(Math::Script(open, Stage::Opened))) => {
+                self.say(")")?;
+                (paragraph(&mut self.frames).into_iter())
+                    .for_each(|(_, scripted)| *scripted = Some(open));
+                Ok(())
+            }
             Some(Frame::Math(Math::Degree(None))) => {
                 let root = match parent(&mut self.frames) {
                     Some(Frame::Math(Math::Radical(open))) => Some(open),
@@ -1237,6 +1284,7 @@ impl Machine<'_> {
             Some(Frame::Math(Math::Listed(listed))) => self.say(&listed.close),
             Some(Frame::Math(
                 Math::Group(Some(_))
+                | Math::Script(_, Stage::Empty)
                 | Math::Degree(Some(_))
                 | Math::Radical(Some(_))
                 | Math::Function
@@ -1244,7 +1292,12 @@ impl Machine<'_> {
                 | Math::Upper,
             )) => Ok(()),
             Some(
-                Frame::Text | Frame::Alternate(_) | Frame::Dropped | Frame::Control | Frame::Passed,
+                Frame::Text
+                | Frame::Alternate(_)
+                | Frame::Dropped
+                | Frame::Control
+                | Frame::Properties
+                | Frame::Passed,
             ) => Ok(()),
             None => Err(Unreadable::Shape),
         }
@@ -1266,6 +1319,7 @@ impl Machine<'_> {
                 | Frame::Dropped
                 | Frame::Math(_)
                 | Frame::Control
+                | Frame::Properties
                 | Frame::Passed,
             )
             | None => Ok(()),
@@ -1279,20 +1333,16 @@ impl Machine<'_> {
             Standing::Shown => {}
         }
         let opened = self.open()?;
-        let pieces = (self.frames.iter_mut().rev())
-            .find_map(|frame| match frame {
-                Frame::Paragraph(pieces, _) => Some(pieces),
-                Frame::Table(_)
-                | Frame::Row(_)
-                | Frame::Cell(..)
-                | Frame::Text
-                | Frame::Alternate(_)
-                | Frame::Dropped
-                | Frame::Math(_)
-                | Frame::Control
-                | Frame::Passed => None,
-            })
-            .ok_or(Unreadable::Shape)?;
+        let (pieces, scripted) = paragraph(&mut self.frames).ok_or(Unreadable::Shape)?;
+        let resumed = (scripted.take()).filter(|open| opened.as_deref() == Some(*open));
+        let opened = match (resumed, pieces.last_mut()) {
+            (Some(_), Some(Piece::Text(last))) => {
+                // PROOF: the `)` that closed the script is the last thing written.
+                last.pop();
+                None
+            }
+            (Some(_), Some(Piece::Image(_)) | None) | (None, _) => opened,
+        };
         for piece in opened.map(Piece::Text).into_iter().chain([piece]) {
             match (pieces.last_mut(), piece) {
                 (Some(Piece::Text(last)), Piece::Text(text)) => last.push_str(&text),
@@ -1312,6 +1362,12 @@ impl Machine<'_> {
             .take_while(|frame| !matches!(frame, Frame::Paragraph(..)))
             .filter_map(|frame| match frame {
                 Frame::Math(Math::Group(open) | Math::Degree(open)) => open.take(),
+                Frame::Math(Math::Script(open, stage)) => {
+                    match mem::replace(stage, Stage::Opened) {
+                        Stage::Empty => Some(*open),
+                        Stage::Opened => None,
+                    }
+                }
                 Frame::Math(
                     Math::Listed(_) | Math::Radical(_) | Math::Function | Math::Lower | Math::Upper,
                 )
@@ -1323,6 +1379,7 @@ impl Machine<'_> {
                 | Frame::Alternate(_)
                 | Frame::Dropped
                 | Frame::Control
+                | Frame::Properties
                 | Frame::Passed => None,
             })
             .collect::<Vec<_>>()
@@ -1374,7 +1431,7 @@ impl Machine<'_> {
     fn deliver(&mut self, block: Block) -> Result<(), Unreadable> {
         self.budget.take(size_of::<Block>())?;
         let host = (self.frames.iter_mut().rev()).find_map(|frame| match frame {
-            Frame::Cell(Cell { blocks, .. }, _) | Frame::Paragraph(_, blocks) => Some(blocks),
+            Frame::Cell(Cell { blocks, .. }, _) | Frame::Paragraph(_, blocks, _) => Some(blocks),
             Frame::Table(_)
             | Frame::Row(_)
             | Frame::Text
@@ -1382,6 +1439,7 @@ impl Machine<'_> {
             | Frame::Dropped
             | Frame::Math(_)
             | Frame::Control
+            | Frame::Properties
             | Frame::Passed => None,
         });
         match host {
@@ -1390,6 +1448,23 @@ impl Machine<'_> {
         }
         Ok(())
     }
+}
+
+/// The innermost paragraph's pieces, and what opened the script that ends them, if any.
+fn paragraph(frames: &mut [Frame]) -> Option<(&mut Vec<Piece>, &mut Option<&'static str>)> {
+    (frames.iter_mut().rev()).find_map(|frame| match frame {
+        Frame::Paragraph(pieces, _, scripted) => Some((pieces, scripted)),
+        Frame::Table(_)
+        | Frame::Row(_)
+        | Frame::Cell(..)
+        | Frame::Text
+        | Frame::Alternate(_)
+        | Frame::Dropped
+        | Frame::Math(_)
+        | Frame::Control
+        | Frame::Properties
+        | Frame::Passed => None,
+    })
 }
 
 /// The innermost frame a content control (`w:sdt`, `w:customXml`) passed through leaves.

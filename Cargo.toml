@@ -23,8 +23,8 @@ base64 = "0.23.1"
 cfb = "0.17.0"
 # A `.doc`'s cp1252 and UTF-16LE pieces, by the WHATWG Encoding Standard (Mozilla's).
 encoding_rs = "0.8.44"
-# The four formats a client sends; the defaults add native AV1 code and decoders we never read.
-image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# A picture's format by its first bytes; no feature, as each is a decoder.
+image = { version = "0.25.10", default-features = false }
 percent-encoding = "2.3.2"
 # A `.docx`'s parts as streamed events, which its Mealy transcript reads; expands no DTD entity.
 quick-xml = "0.42.0"
