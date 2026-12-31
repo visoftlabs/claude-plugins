@@ -1,6 +1,6 @@
 # `check` runs every validation; `release` is the plugin as Claude installs it; `files` what the tests read.
 
-FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c AS rust
+FROM docker.io/library/rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS rust
 
 # The workspace alone: the binaries are a function of it.
 FROM scratch AS sources
@@ -18,7 +18,7 @@ CMD ["cargo", "test", "--release", "--locked", "--workspace"]
 
 # `word-read`: a universal macOS binary and a Windows `.exe` for one command; zig links both without their SDKs.
 # Built on x86_64 wherever the build runs (emulated elsewhere): a link's bytes depend on its builder's architecture.
-FROM --platform=linux/amd64 docker.io/library/rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c AS plugin
+FROM --platform=linux/amd64 docker.io/library/rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS plugin
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ZIG=0.17.1
 ADD --checksum=sha256:3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a https://ziglang.org/download/$ZIG/zig-x86_64-linux-$ZIG.tar.xz /tmp/zig.tar.xz
@@ -27,7 +27,7 @@ RUN apt-get update \
  && rm --recursive --force /var/lib/apt/lists/* \
  && tar --extract --file /tmp/zig.tar.xz --directory /opt \
  && ln --symbolic "/opt/zig-x86_64-linux-$ZIG/zig" /usr/local/bin/zig \
- && cargo install --locked cargo-zigbuild@0.25.0
+ && cargo install --locked cargo-zigbuild@0.25.1
 # Links rebuilt bit for bit: a Mach-O's UUID hashes its symbol table, which names rustc's randomly
 # named temporary objects until stripped, so it is stripped as it links; a PE stamps the link's time.
 ENV CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-s" \
@@ -57,7 +57,7 @@ COPY --from=package /word-read.zip /
 
 # Word's and Word 97's files as LibreOffice writes them from one source, an oracle apart from `crates/word`.
 # On x86_64 as `plugin`; whether LibreOffice's bytes follow the builder's architecture is unmeasured.
-FROM --platform=linux/amd64 docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS convert
+FROM --platform=linux/amd64 docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS convert
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends libreoffice-writer-nogui \

@@ -27,7 +27,7 @@ encoding_rs = "0.8.44"
 image = { version = "0.25.10", default-features = false }
 percent-encoding = "2.3.2"
 # A `.docx`'s parts as streamed events, which its Mealy transcript reads; expands no DTD entity.
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 regex = "1.13.2"
 # The Model Context Protocol's own Rust SDK; `transport-io` for `word-read`'s stdio.
 rmcp = { version = "3.16.0", features = ["transport-io"] }

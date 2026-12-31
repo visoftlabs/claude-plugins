@@ -1,4 +1,4 @@
-# github/gitignore@2dd7806: Rust, Global/macOS, Global/VisualStudioCode. Each unanchored pattern is written
+# github/gitignore@69439cb: Rust, Global/macOS, Global/VisualStudioCode. Each unanchored pattern is written
 # `**/…`, as git reads it, so `.containerignore` repeats this file verbatim.
 
 # github/gitignore Rust.gitignore
